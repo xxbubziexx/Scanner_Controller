@@ -488,6 +488,7 @@ This living document is the **shared memory** between AI models, human developer
 - **Verification Performed:**
   - Static check: verified zero emojis (`ord >= 0x2600`) across `static/index.html`, `static/app.js`, and `static/style.css` and 37/37 token set parity against `crates/sc-metadata/src/formatters.rs`.
   - Windows gate: `cargo fmt --all -- --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace --no-fail-fast` (46 passed, 0 failed).
+  - VM 123 deploy (`6dde154`): `cargo build --release --bin scanner-controller` succeeded in `13.13s`; verified `/`, `/static/app.js`, and `/static/style.css` return `200 OK` with `Cache-Control: no-cache`, zero emojis, `cheatsheetDrawer_a`/`_b`/`_rec`, `insertPlaceholderToken`, and canonical tokens (`%YY`, `%MM`, `%DD`, `%TT`, `%FT`, `%U1`, `%ST1`, `%STC`, `%AF1`); `GET /api/health` returned `healthy` with both `scanner_a` (`BCD436HP`) and `scanner_b` (`BCD996P2`) connected.
 - **Gotchas / Warnings for Next Model:**
   - None.
-- **Next Tasks / Unfinished Work:** Deploy and verify live on VM 123.
+- **Next Tasks / Unfinished Work:** None.
