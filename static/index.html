@@ -469,20 +469,43 @@
                 </select>
               </div>
               <div class="form-group full-width">
-                <label>Filename Template Pattern</label>
-                <input type="text" id="cfg_filename_template_a" class="form-input" placeholder="%DT - %S - %C (%TG)" oninput="updateTemplatePreviews()">
+                <div style="display: flex; justify-content: space-between; align-items: center;">
+                  <label for="cfg_filename_template_a">Filename Template Pattern</label>
+                  <button type="button" class="btn-inline-refresh" onclick="toggleCheatsheetDrawer('a')">
+                    <span>Cheatsheet</span>
+                  </button>
+                </div>
+                <input type="text" id="cfg_filename_template_a" class="form-input" placeholder="%TT %D %C" onfocus="setActiveTemplateTarget('a', this.id)" oninput="updateTemplatePreviews()">
                 <div class="preset-row">
-                  <button type="button" class="preset-chip" onclick="applyTemplatePreset('a', '%DT - %S - %C (%TG)', '%C (%TG)')">ProScan Default</button>
-                  <button type="button" class="preset-chip" onclick="applyTemplatePreset('a', '%C_%TG_%F', '%C')">Simple</button>
-                  <button type="button" class="preset-chip" onclick="applyTemplatePreset('a', '%Y-%M-%D_%H%N%S_%S_%G_%C_%TG', '%S - %G - %C (%TG)')">Detailed</button>
-                  <button type="button" class="preset-chip" onclick="applyTemplatePreset('a', '%G - %C (%TF)', '%G: %C')">Dept/Chan</button>
+                  <button type="button" class="preset-chip" onclick="applyTemplatePreset('a', '%TT %D %C', '%G - %C')">ProScan Default</button>
+                  <button type="button" class="preset-chip" onclick="applyTemplatePreset('a', '%YY-%M-%DD %TT - %S - %C (%FT)', '%S - %C (%FT)')">Timestamped</button>
+                  <button type="button" class="preset-chip" onclick="applyTemplatePreset('a', '%C_%FT_%F', '%C')">Simple</button>
+                  <button type="button" class="preset-chip" onclick="applyTemplatePreset('a', '%G - %C (%FT)', '%G: %C')">Dept/Chan</button>
                 </div>
                 <div class="template-preview" id="preview_fn_a">Preview: --</div>
               </div>
               <div class="form-group full-width">
-                <label>TIT2 (Title) Tag Pattern</label>
-                <input type="text" id="cfg_tit2_template_a" class="form-input" placeholder="%C (%TG)" oninput="updateTemplatePreviews()">
+                <label for="cfg_tit2_template_a">TIT2 (Title) Tag Pattern</label>
+                <input type="text" id="cfg_tit2_template_a" class="form-input" placeholder="%C (%FT)" onfocus="setActiveTemplateTarget('a', this.id)" oninput="updateTemplatePreviews()">
                 <div class="template-preview" id="preview_tit2_a">TIT2: --</div>
+              </div>
+              <div class="form-group full-width">
+                <details class="specifiers-drawer" id="cheatsheetDrawer_a">
+                  <summary>Placeholder Cheatsheet (37 ProScan Tokens &mdash; Click to Insert)</summary>
+                  <div class="spec-note">%YY=2026 vs %Y=26 &middot; %MM=Nov vs %M=11 &middot; %D=11/21/26 vs %DD=21 &middot; / \ : become - in filenames</div>
+                  <div class="specifiers-toolbar">
+                    <input type="text" class="form-input spec-search" placeholder="Filter tokens (e.g. time, tone, %FT)..." oninput="filterCheatsheet('a', this.value)">
+                    <div class="spec-filter-pills">
+                      <button type="button" class="spec-filter-btn active" onclick="setCheatsheetGroup('a', 'all', this)">All</button>
+                      <button type="button" class="spec-filter-btn" onclick="setCheatsheetGroup('a', 'datetime', this)">Date &amp; Time</button>
+                      <button type="button" class="spec-filter-btn" onclick="setCheatsheetGroup('a', 'radio', this)">Radio</button>
+                      <button type="button" class="spec-filter-btn" onclick="setCheatsheetGroup('a', 'signal', this)">Signal</button>
+                      <button type="button" class="spec-filter-btn" onclick="setCheatsheetGroup('a', 'meta', this)">Scanner</button>
+                    </div>
+                    <span class="spec-feedback" id="cheatsheetStatus_a"></span>
+                  </div>
+                  <div class="specifiers-grid" id="specifiersGrid_a"></div>
+                </details>
               </div>
             </div>
           </div>
@@ -549,20 +572,43 @@
                 </select>
               </div>
               <div class="form-group full-width">
-                <label>Filename Template Pattern</label>
-                <input type="text" id="cfg_filename_template_b" class="form-input" placeholder="%DT - %S - %C (%TG)" oninput="updateTemplatePreviews()">
+                <div style="display: flex; justify-content: space-between; align-items: center;">
+                  <label for="cfg_filename_template_b">Filename Template Pattern</label>
+                  <button type="button" class="btn-inline-refresh b-accent" onclick="toggleCheatsheetDrawer('b')">
+                    <span>Cheatsheet</span>
+                  </button>
+                </div>
+                <input type="text" id="cfg_filename_template_b" class="form-input" placeholder="%TT %D %C" onfocus="setActiveTemplateTarget('b', this.id)" oninput="updateTemplatePreviews()">
                 <div class="preset-row">
-                  <button type="button" class="preset-chip" onclick="applyTemplatePreset('b', '%DT - %S - %C (%TG)', '%C (%TG)')">ProScan Default</button>
-                  <button type="button" class="preset-chip" onclick="applyTemplatePreset('b', '%C_%TG_%F', '%C')">Simple</button>
-                  <button type="button" class="preset-chip" onclick="applyTemplatePreset('b', '%Y-%M-%D_%H%N%S_%S_%G_%C_%TG', '%S - %G - %C (%TG)')">Detailed</button>
-                  <button type="button" class="preset-chip" onclick="applyTemplatePreset('b', '%G - %C (%TF)', '%G: %C')">Dept/Chan</button>
+                  <button type="button" class="preset-chip" onclick="applyTemplatePreset('b', '%TT %D %C', '%G - %C')">ProScan Default</button>
+                  <button type="button" class="preset-chip" onclick="applyTemplatePreset('b', '%YY-%M-%DD %TT - %S - %C (%FT)', '%S - %C (%FT)')">Timestamped</button>
+                  <button type="button" class="preset-chip" onclick="applyTemplatePreset('b', '%C_%FT_%F', '%C')">Simple</button>
+                  <button type="button" class="preset-chip" onclick="applyTemplatePreset('b', '%G - %C (%FT)', '%G: %C')">Dept/Chan</button>
                 </div>
                 <div class="template-preview" id="preview_fn_b">Preview: --</div>
               </div>
               <div class="form-group full-width">
-                <label>TIT2 (Title) Tag Pattern</label>
-                <input type="text" id="cfg_tit2_template_b" class="form-input" placeholder="%C (%TG)" oninput="updateTemplatePreviews()">
+                <label for="cfg_tit2_template_b">TIT2 (Title) Tag Pattern</label>
+                <input type="text" id="cfg_tit2_template_b" class="form-input" placeholder="%C (%FT)" onfocus="setActiveTemplateTarget('b', this.id)" oninput="updateTemplatePreviews()">
                 <div class="template-preview" id="preview_tit2_b">TIT2: --</div>
+              </div>
+              <div class="form-group full-width">
+                <details class="specifiers-drawer" id="cheatsheetDrawer_b">
+                  <summary>Placeholder Cheatsheet (37 ProScan Tokens &mdash; Click to Insert)</summary>
+                  <div class="spec-note">%YY=2026 vs %Y=26 &middot; %MM=Nov vs %M=11 &middot; %D=11/21/26 vs %DD=21 &middot; / \ : become - in filenames</div>
+                  <div class="specifiers-toolbar">
+                    <input type="text" class="form-input spec-search" placeholder="Filter tokens (e.g. time, tone, %FT)..." oninput="filterCheatsheet('b', this.value)">
+                    <div class="spec-filter-pills">
+                      <button type="button" class="spec-filter-btn active" onclick="setCheatsheetGroup('b', 'all', this)">All</button>
+                      <button type="button" class="spec-filter-btn" onclick="setCheatsheetGroup('b', 'datetime', this)">Date &amp; Time</button>
+                      <button type="button" class="spec-filter-btn" onclick="setCheatsheetGroup('b', 'radio', this)">Radio</button>
+                      <button type="button" class="spec-filter-btn" onclick="setCheatsheetGroup('b', 'signal', this)">Signal</button>
+                      <button type="button" class="spec-filter-btn" onclick="setCheatsheetGroup('b', 'meta', this)">Scanner</button>
+                    </div>
+                    <span class="spec-feedback" id="cheatsheetStatus_b"></span>
+                  </div>
+                  <div class="specifiers-grid" id="specifiersGrid_b"></div>
+                </details>
               </div>
             </div>
           </div>
@@ -605,8 +651,20 @@
             </div>
 
             <!-- ProScan 37 % Format Specifiers Reference Drawer -->
-            <details class="specifiers-drawer">
-              <summary>ProScan % Format Specifiers Reference (37 Tokens)</summary>
+            <details class="specifiers-drawer" id="cheatsheetDrawer_rec">
+              <summary>Placeholder Cheatsheet (37 ProScan Tokens &mdash; Click to Copy)</summary>
+              <div class="spec-note">%YY=2026 vs %Y=26 &middot; %MM=Nov vs %M=11 &middot; %D=11/21/26 vs %DD=21 &middot; / \ : become - in filenames</div>
+              <div class="specifiers-toolbar">
+                <input type="text" class="form-input spec-search" placeholder="Filter tokens (e.g. time, tone, %FT)..." oninput="filterCheatsheet('rec', this.value)">
+                <div class="spec-filter-pills">
+                  <button type="button" class="spec-filter-btn active" onclick="setCheatsheetGroup('rec', 'all', this)">All</button>
+                  <button type="button" class="spec-filter-btn" onclick="setCheatsheetGroup('rec', 'datetime', this)">Date &amp; Time</button>
+                  <button type="button" class="spec-filter-btn" onclick="setCheatsheetGroup('rec', 'radio', this)">Radio</button>
+                  <button type="button" class="spec-filter-btn" onclick="setCheatsheetGroup('rec', 'signal', this)">Signal</button>
+                  <button type="button" class="spec-filter-btn" onclick="setCheatsheetGroup('rec', 'meta', this)">Scanner</button>
+                </div>
+                <span class="spec-feedback" id="cheatsheetStatus_rec"></span>
+              </div>
               <div class="specifiers-grid" id="specifiersGrid"></div>
             </details>
           </div>

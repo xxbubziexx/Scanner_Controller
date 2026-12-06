@@ -476,3 +476,18 @@ This living document is the **shared memory** between AI models, human developer
 - **Gotchas / Warnings for Next Model:**
   - None.
 - **Next Tasks / Unfinished Work:** None.
+
+### 2026-12-06 15:44 | Gemini / Antigravity (Windows Dev Workstation & VM 123 Deploy)
+- **Phase:** Settings UX — Interactive ProScan Placeholder Cheatsheet (37 Canonical Tokens)
+- **Work Performed:**
+  - Synced `PROSCAN_SPECIFIERS` and `formatPreviewTemplate(tpl, scannerLabel, forFilename)` in [`static/app.js`](static/app.js) 1-to-1 with all 37 canonical tokens and exact replacement evaluation order from [`crates/sc-metadata/src/formatters.rs`](crates/sc-metadata/src/formatters.rs) (fixing previously drifted `%D1`/`%T1`/`%M2`/`%N`/`%TF` tokens to `%YY`, `%Y`, `%MM`, `%M`, `%D`, `%DD`, `%TT`, `%H`, `%FT`, `%U1`–`%U3`, `%TA`, `%TB`, `%ST`, `%ST1`, `%STC`, `%AC`, `%SC`, `%P`, `%R`, `%L1`, `%L2`, `%FA`, `%SI`, `%DE`, `%B`, `%AF1`, `%AF2`).
+  - Added interactive click-to-insert Placeholder Cheatsheet drawers (`cheatsheetDrawer_a` / `cheatsheetDrawer_b`, quick `Cheatsheet` toggle button, active field caret insertion via `insertPlaceholderToken`, live search + category filter pills `datetime`/`radio`/`signal`/`meta`, and syntax gotcha notes) inside Scanner A and Scanner B tabs in [`static/index.html`](static/index.html) and [`static/app.js`](static/app.js), plus click-to-copy filterable reference on Tab 3 (`cheatsheetDrawer_rec`).
+  - Fixed preset template chips (`ProScan Default`, `Timestamped`, `Simple`, `Dept/Chan`) to use valid ProScan tokens and styled interactive `.spec-item` token cards and toolbar controls in [`static/style.css`](static/style.css).
+- **Intentional Behaviour Deviations from Python:** Web UI Settings exposes interactive click-to-insert cheatsheet aligned directly to `sc-metadata` formatter implementation.
+- **Live Capture Impact:** Brief service restart on VM 123 during release rebuild/deploy.
+- **Verification Performed:**
+  - Static check: verified zero emojis (`ord >= 0x2600`) across `static/index.html`, `static/app.js`, and `static/style.css` and 37/37 token set parity against `crates/sc-metadata/src/formatters.rs`.
+  - Windows gate: `cargo fmt --all -- --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace --no-fail-fast` (46 passed, 0 failed).
+- **Gotchas / Warnings for Next Model:**
+  - None.
+- **Next Tasks / Unfinished Work:** Deploy and verify live on VM 123.

@@ -9,54 +9,206 @@ let clearedEventTimestamp = 0;
 const STANDARD_BAUDS = [115200, 57600, 38400, 19200, 9600, 4800, 2400];
 
 const PROSCAN_SPECIFIERS = [
-  { code: "%DT", desc: "Date & Time (YYYY-MM-DD HH-MM-SS)" },
-  { code: "%D1", desc: "Date (YYYY-MM-DD)" },
-  { code: "%T1", desc: "Time 24h (HH-MM-SS)" },
-  { code: "%Y", desc: "Year (4-digit)" },
-  { code: "%Y1", desc: "Year (4-digit)" },
-  { code: "%Y2", desc: "Year (2-digit)" },
-  { code: "%M", desc: "Month (01-12)" },
-  { code: "%M1", desc: "Month (01-12)" },
-  { code: "%M2", desc: "Month Abbrev (Jan-Dec)" },
-  { code: "%M3", desc: "Month Name (January..)" },
-  { code: "%D", desc: "Day of Month (01-31)" },
-  { code: "%D2", desc: "Weekday Abbrev (Mon-Sun)" },
-  { code: "%D3", desc: "Weekday Name (Monday..)" },
-  { code: "%H", desc: "Hour 24h (00-23)" },
-  { code: "%H1", desc: "Hour 24h (00-23)" },
-  { code: "%H2", desc: "Hour 12h (01-12)" },
-  { code: "%I", desc: "Hour 12h (01-12)" },
-  { code: "%N", desc: "Minute (00-59)" },
-  { code: "%M4", desc: "Minute (00-59)" },
-  { code: "%S1", desc: "Second (00-59)" },
-  { code: "%P", desc: "AM / PM" },
-  { code: "%AMPM", desc: "AM / PM" },
-  { code: "%S", desc: "System Name" },
-  { code: "%G", desc: "Department / Group Name" },
-  { code: "%C", desc: "Channel Name" },
-  { code: "%F", desc: "Frequency (0155.7975)" },
-  { code: "%TG", desc: "TalkGroup ID (TGID)" },
-  { code: "%TF", desc: "TGID or Frequency" },
-  { code: "%FT", desc: "Frequency or TGID" },
-  { code: "%U", desc: "Unit ID (UID)" },
-  { code: "%U1", desc: "Unit ID Name" },
-  { code: "%T", desc: "Tone (CTCSS/DCS/NAC)" },
-  { code: "%MD", desc: "Modulation (NFM/P25/AM)" },
-  { code: "%A", desc: "Site Name" },
-  { code: "%N1", desc: "System Number" },
-  { code: "%N2", desc: "Department Number" },
-  { code: "%N3", desc: "Channel Number" }
+  // Date & Time (9)
+  { code: "%DT", group: "datetime", desc: "Date & Time", example: "11/21/26 4:30:00 PM" },
+  { code: "%D", group: "datetime", desc: "Full Date (MM/DD/YY)", example: "11/21/26" },
+  { code: "%TT", group: "datetime", desc: "Time (12h AM/PM)", example: "4:30:00 PM" },
+  { code: "%YY", group: "datetime", desc: "Year (4-digit)", example: "2026" },
+  { code: "%Y", group: "datetime", desc: "Year (2-digit)", example: "26" },
+  { code: "%MM", group: "datetime", desc: "Month Name (Jan..Dec)", example: "Nov" },
+  { code: "%M", group: "datetime", desc: "Month Number (01..12)", example: "11" },
+  { code: "%DD", group: "datetime", desc: "Day of Month (01..31)", example: "21" },
+  { code: "%H", group: "datetime", desc: "Hour (24h 00..23)", example: "16" },
+  // Radio & Channel (12)
+  { code: "%S", group: "radio", desc: "System Name", example: "St. Francois" },
+  { code: "%G", group: "radio", desc: "Department / Group", example: "Central Dispatch" },
+  { code: "%C", group: "radio", desc: "Channel Name", example: "Fire: Main 1" },
+  { code: "%F", group: "radio", desc: "Frequency (+ DMR Slot)", example: "154.2125" },
+  { code: "%TG", group: "radio", desc: "TalkGroup ID (TGID)", example: "1024" },
+  { code: "%FT", group: "radio", desc: "TGID if set, else Freq", example: "1024" },
+  { code: "%SI", group: "radio", desc: "Site Name", example: "North Simulcast" },
+  { code: "%FA", group: "radio", desc: "Favorites List Name", example: "County Fire" },
+  { code: "%DE", group: "radio", desc: "Department Alias", example: "Central Dispatch" },
+  { code: "%B", group: "radio", desc: "Bank / Group Alias", example: "Central Dispatch" },
+  { code: "%L2", group: "radio", desc: "System Alias", example: "St. Francois" },
+  { code: "%L1", group: "radio", desc: "Channel Alias", example: "Fire: Main 1" },
+  // Signal & Unit ID (8)
+  { code: "%T", group: "signal", desc: "Tone (CTCSS/DCS/NAC)", example: "C203.5" },
+  { code: "%MD", group: "signal", desc: "Modulation (NFM/P25/AM)", example: "NFM" },
+  { code: "%R", group: "signal", desc: "RSSI Signal Level", example: "435" },
+  { code: "%U1", group: "signal", desc: "Unit ID / Alpha Alias", example: "Unit 402" },
+  { code: "%U2", group: "signal", desc: "Unit ID Number", example: "44021" },
+  { code: "%U3", group: "signal", desc: "Unit ID Number Alias", example: "44021" },
+  { code: "%TA", group: "signal", desc: "Fire Tone-Out A (Hz)", example: "584.8" },
+  { code: "%TB", group: "signal", desc: "Fire Tone-Out B (Hz)", example: "810.2" },
+  // Scanner & App (8)
+  { code: "%ST", group: "meta", desc: "Scanner Model", example: "BCD436HP" },
+  { code: "%P", group: "meta", desc: "Serial COM/TTY Port", example: "5" },
+  { code: "%ST1", group: "meta", desc: "Service Type", example: "Fire Dispatch" },
+  { code: "%STC", group: "meta", desc: "Service Type Color", example: "Red" },
+  { code: "%AC", group: "meta", desc: "Alert LED Color", example: "Blue" },
+  { code: "%SC", group: "meta", desc: "Scanner State", example: "Receiving" },
+  { code: "%AF1", group: "meta", desc: "Program Directory Path", example: "/opt/scanner-controller" },
+  { code: "%AF2", group: "meta", desc: "Program Binary Name", example: "scanner-controller" }
 ];
 
-function renderSpecifiersReference() {
-  const grid = document.getElementById("specifiersGrid");
+const lastTemplateInputId = {
+  a: "cfg_filename_template_a",
+  b: "cfg_filename_template_b"
+};
+
+const cheatsheetState = {
+  a: { group: "all", query: "" },
+  b: { group: "all", query: "" },
+  rec: { group: "all", query: "" }
+};
+
+function setActiveTemplateTarget(suffix, inputId) {
+  if (lastTemplateInputId[suffix] !== undefined) {
+    lastTemplateInputId[suffix] = inputId;
+  }
+}
+
+function showCheatsheetStatus(statusElId, msg) {
+  const el = document.getElementById(statusElId);
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.add("visible");
+  if (el._hideTimer) clearTimeout(el._hideTimer);
+  el._hideTimer = setTimeout(() => {
+    el.classList.remove("visible");
+  }, 1800);
+}
+
+function toggleCheatsheetDrawer(suffix) {
+  const drawer = document.getElementById(`cheatsheetDrawer_${suffix}`);
+  if (!drawer) return;
+  drawer.open = !drawer.open;
+  if (drawer.open) {
+    drawer.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+}
+
+function insertPlaceholderToken(suffix, code) {
+  const targetId = lastTemplateInputId[suffix] || `cfg_filename_template_${suffix}`;
+  const input = document.getElementById(targetId) || document.getElementById(`cfg_filename_template_${suffix}`);
+  if (!input) return;
+
+  const val = input.value || "";
+  const start = typeof input.selectionStart === "number" ? input.selectionStart : val.length;
+  const end = typeof input.selectionEnd === "number" ? input.selectionEnd : val.length;
+
+  const needsSpaceBefore = start > 0 && val[start - 1] !== " " && val[start - 1] !== "(" && val[start - 1] !== "_" && val[start - 1] !== "-";
+  const insertText = needsSpaceBefore ? ` ${code}` : code;
+  const updated = val.slice(0, start) + insertText + val.slice(end);
+  input.value = updated;
+
+  const caret = start + insertText.length;
+  input.focus();
+  if (typeof input.setSelectionRange === "function") {
+    input.setSelectionRange(caret, caret);
+  }
+
+  updateTemplatePreviews();
+  const fieldLabel = input.id.includes("tit2") ? "TIT2" : "Filename";
+  showCheatsheetStatus(`cheatsheetStatus_${suffix}`, `Inserted ${code} into ${fieldLabel}`);
+}
+
+function copyPlaceholderToken(code, statusElId) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    navigator.clipboard.writeText(code).then(() => {
+      showCheatsheetStatus(statusElId, `Copied ${code}`);
+    }).catch(() => {
+      showCheatsheetStatus(statusElId, `Token: ${code}`);
+    });
+  } else {
+    showCheatsheetStatus(statusElId, `Token: ${code}`);
+  }
+}
+
+function renderCheatsheetGrid(scope) {
+  const gridId = scope === "rec" ? "specifiersGrid" : `specifiersGrid_${scope}`;
+  const grid = document.getElementById(gridId);
   if (!grid) return;
-  grid.innerHTML = PROSCAN_SPECIFIERS.map(s => `
-    <div class="spec-item">
-      <span class="spec-code">${s.code}</span>
-      <span class="spec-desc">${s.desc}</span>
-    </div>
-  `).join("");
+
+  const st = cheatsheetState[scope] || { group: "all", query: "" };
+  const q = st.query.trim().toLowerCase();
+
+  const filtered = PROSCAN_SPECIFIERS.filter(item => {
+    if (st.group !== "all" && item.group !== st.group) return false;
+    if (!q) return true;
+    return item.code.toLowerCase().includes(q)
+      || item.desc.toLowerCase().includes(q)
+      || item.example.toLowerCase().includes(q);
+  });
+
+  const fragment = document.createDocumentFragment();
+  if (filtered.length === 0) {
+    const emptyEl = document.createElement("div");
+    emptyEl.className = "spec-empty";
+    emptyEl.textContent = "No matching placeholders.";
+    fragment.appendChild(emptyEl);
+  } else {
+    for (const s of filtered) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "spec-item";
+      btn.title = scope === "rec" ? `Click to copy ${s.code}` : `Click to insert ${s.code}`;
+      btn.addEventListener("click", () => {
+        if (scope === "rec") {
+          copyPlaceholderToken(s.code, "cheatsheetStatus_rec");
+        } else {
+          insertPlaceholderToken(scope, s.code);
+        }
+      });
+
+      const topRow = document.createElement("span");
+      topRow.className = "spec-top";
+
+      const codeEl = document.createElement("span");
+      codeEl.className = "spec-code";
+      codeEl.textContent = s.code;
+
+      const exEl = document.createElement("span");
+      exEl.className = "spec-example";
+      exEl.textContent = s.example;
+
+      topRow.appendChild(codeEl);
+      topRow.appendChild(exEl);
+
+      const descEl = document.createElement("span");
+      descEl.className = "spec-desc";
+      descEl.textContent = s.desc;
+
+      btn.appendChild(topRow);
+      btn.appendChild(descEl);
+      fragment.appendChild(btn);
+    }
+  }
+
+  grid.replaceChildren(fragment);
+}
+
+function setCheatsheetGroup(scope, group, btnEl) {
+  if (!cheatsheetState[scope]) return;
+  cheatsheetState[scope].group = group;
+  if (btnEl && btnEl.parentElement) {
+    btnEl.parentElement.querySelectorAll(".spec-filter-btn").forEach(b => b.classList.remove("active"));
+    btnEl.classList.add("active");
+  }
+  renderCheatsheetGrid(scope);
+}
+
+function filterCheatsheet(scope, query) {
+  if (!cheatsheetState[scope]) return;
+  cheatsheetState[scope].query = query || "";
+  renderCheatsheetGrid(scope);
+}
+
+function renderSpecifiersReference() {
+  renderCheatsheetGrid("a");
+  renderCheatsheetGrid("b");
+  renderCheatsheetGrid("rec");
 }
 
 function switchSettingsTab(tabKey) {
@@ -77,46 +229,69 @@ function syncSettingsEnablePill(suffix) {
   pill.classList.toggle("off", !enabled);
 }
 
-function formatPreviewTemplate(tpl, scannerLabel) {
+function formatPreviewTemplate(tpl, scannerLabel, forFilename) {
   if (!tpl) return "";
-  return tpl
-    .replace(/%DT/g, "2026-11-08 16-30-00")
-    .replace(/%D1/g, "2026-11-08")
-    .replace(/%T1/g, "16-30-00")
-    .replace(/%Y1/g, "2026")
-    .replace(/%Y2/g, "26")
-    .replace(/%Y/g, "2026")
-    .replace(/%M4/g, "30")
-    .replace(/%M3/g, "November")
-    .replace(/%M2/g, "Nov")
-    .replace(/%M1/g, "11")
-    .replace(/%M/g, "11")
-    .replace(/%D3/g, "Sunday")
-    .replace(/%D2/g, "Sun")
-    .replace(/%D/g, "08")
-    .replace(/%H2/g, "04")
-    .replace(/%H1/g, "16")
-    .replace(/%H/g, "16")
-    .replace(/%I/g, "04")
-    .replace(/%N1/g, "1")
-    .replace(/%N2/g, "10")
-    .replace(/%N3/g, "104")
-    .replace(/%N/g, "30")
-    .replace(/%S1/g, "00")
-    .replace(/%AMPM/g, "PM")
-    .replace(/%P/g, "PM")
-    .replace(/%S/g, scannerLabel === "b" ? "County Simulcast" : "Metro P25")
-    .replace(/%G/g, scannerLabel === "b" ? "Sheriff Primary" : "Police Dispatch")
-    .replace(/%C/g, scannerLabel === "b" ? "SO Dispatch 1" : "PD North Disp")
-    .replace(/%TF/g, "1024")
-    .replace(/%FT/g, "0851.2500")
-    .replace(/%TG/g, "1024")
-    .replace(/%F/g, "0851.2500")
-    .replace(/%U1/g, "Unit 402")
-    .replace(/%U/g, "44021")
-    .replace(/%MD/g, "P25")
-    .replace(/%T/g, "NAC 293")
-    .replace(/%A/g, "North Simulcast");
+  const isB = scannerLabel === "b";
+  const sys = isB ? "County Simulcast" : "St. Francois";
+  const dept = isB ? "Sheriff Primary" : "Central Dispatch";
+  const chan = isB ? "SO Dispatch 1" : "Fire: Main 1";
+  const freq = isB ? "156.1500" : "154.2125";
+  const tgid = isB ? "1024" : "";
+  const ft = tgid || freq;
+  const tone = isB ? "C192.8" : "C203.5";
+  const model = isB ? "BCD996P2" : "BCD436HP";
+  const port = isB ? "6" : "5";
+
+  // Exact ProScan Engine A replacement order matching sc-metadata/src/formatters.rs:72-110
+  const replacements = [
+    ["%FT", ft],
+    ["%TG", tgid],
+    ["%L2", sys],
+    ["%L1", chan],
+    ["%ST1", isB ? "Law Dispatch" : "Fire Dispatch"],
+    ["%STC", "Red"],
+    ["%AC", "Blue"],
+    ["%SC", "Receiving"],
+    ["%ST", model],
+    ["%DD", "21"],
+    ["%DT", "11/21/26 4:30:00 PM"],
+    ["%TT", "4:30:00 PM"],
+    ["%H", "16"],
+    ["%MM", "Nov"],
+    ["%YY", "2026"],
+    ["%AF1", "/opt/scanner-controller"],
+    ["%AF2", "scanner-controller"],
+    ["%FA", "County Fire"],
+    ["%SI", "North Simulcast"],
+    ["%S", sys],
+    ["%G", dept],
+    ["%B", dept],
+    ["%DE", dept],
+    ["%C", chan],
+    ["%F", freq],
+    ["%TA", "584.8"],
+    ["%TB", "810.2"],
+    ["%T", tone],
+    ["%MD", "NFM"],
+    ["%R", "435"],
+    ["%U1", "Unit 402"],
+    ["%U2", "44021"],
+    ["%U3", "44021"],
+    ["%P", port],
+    ["%D", "11/21/26"],
+    ["%M", "11"],
+    ["%Y", "26"]
+  ];
+
+  let result = tpl;
+  for (const [spec, val] of replacements) {
+    result = result.split(spec).join(val);
+  }
+  if (forFilename) {
+    result = result.replace(/[\/\\:]/g, "-").trim().replace(/\.+$/, "");
+    if (!result) return "No Custom Formatters Specified";
+  }
+  return result;
 }
 
 function applyTemplatePreset(suffix, fnPattern, tit2Pattern) {
@@ -139,11 +314,11 @@ function updateTemplatePreviews() {
 
     if (fnInput && fnPrev) {
       const val = fnInput.value.trim() || "%DT - %S - %C (%TG)";
-      fnPrev.innerText = `Preview: ${formatPreviewTemplate(val, suffix)}${ext}`;
+      fnPrev.innerText = `Preview: ${formatPreviewTemplate(val, suffix, true)}${ext}`;
     }
     if (tit2Input && tit2Prev) {
       const val = tit2Input.value.trim() || "%C (%TG)";
-      tit2Prev.innerText = `TIT2: ${formatPreviewTemplate(val, suffix)}`;
+      tit2Prev.innerText = `TIT2: ${formatPreviewTemplate(val, suffix, false)}`;
     }
   });
 }
