@@ -33,9 +33,9 @@ pub use resample::{
     resample_pcm_rubato,
 };
 pub use stream::{
-    is_generic_channel, is_generic_system, is_valid_metadata_status, push_rt_input_callback,
-    should_update_session_status, ActiveCallSession, CompletedCall, DispatchCallback,
-    ScannerAudioRecorder, SingleScannerAudioStream,
+    is_generic_channel, is_generic_system, is_valid_metadata_status, merge_session_status,
+    push_rt_input_callback, should_update_session_status, ActiveCallSession, CompletedCall,
+    DispatchCallback, ScannerAudioRecorder, SingleScannerAudioStream,
 };
 pub use vox::{
     compute_peak_equiv_rms, rms_to_vox_meter, ProScanVoxEngine, VoxEvent, VoxGate,

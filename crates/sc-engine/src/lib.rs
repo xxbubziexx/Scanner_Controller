@@ -476,6 +476,9 @@ pub fn build_dispatch_payload(
         tgid: call.status.tgid.clone(),
         frequency: call.status.frequency,
         modulation: call.status.modulation.clone(),
+        unit_id: call.status.unit_id.clone(),
+        unit_id_name: call.status.unit_id_name.clone(),
+        tone: call.status.tone.clone(),
         rssi: call.status.rssi,
         timestamp: now_ts,
         duration_seconds: call.duration_seconds,
@@ -495,6 +498,7 @@ fn mark_status_disabled(status: &mut ScannerStatus) {
     status.tgid = None;
     status.frequency = None;
     status.unit_id = None;
+    status.unit_id_name = None;
     status.tone = None;
     status.system_name.clear();
     status.dept_name.clear();
@@ -1419,5 +1423,68 @@ mod tests {
         let out_pcm = payload.audio_pcm.unwrap();
         // 1.0 second of 16000 Hz 16-bit mono PCM = 16000 samples = 32000 bytes
         assert_eq!(out_pcm.len(), 32_000);
+    }
+
+    #[test]
+    fn test_completed_call_uid_reaches_pros_chunk() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "sc_engine_uid_e2e_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let mut config = AppConfig::default();
+        config.feeder.enable_feeder = true;
+        config.feeder.feeder_mode = sc_core::FeederMode::DirectoryDrop;
+        config.feeder.inbox_directory = temp_dir.to_string_lossy().into_owned();
+        config.feeder.audio_format = "MP3".to_string();
+        config.feeder.enable_sidecar_json = true;
+        config.feeder.sample_rate = 16_000;
+        config.scanner_a.filename_template = Some("%TT %D %F %U2".to_string());
+        config.scanner_a.tit2_template = Some("%S %TG %G %C %U1".to_string());
+
+        let mut status = ScannerStatus::new("scanner_a", "Scanner A", "BCD436HP");
+        status.system_name = "MOSWIN".to_string();
+        status.dept_name = "Troop I".to_string();
+        status.channel_name = "Dispatch 1".to_string();
+        status.tgid = Some("155".to_string());
+        status.frequency = Some(170.3875);
+        status.unit_id = Some("720101".to_string());
+        status.tone = Some("N 293".to_string());
+
+        let call = CompletedCall {
+            scanner_id: "scanner_a".to_string(),
+            status,
+            pcm_bytes: vec![0_u8; 32_000],
+            duration_seconds: 1.0,
+            sample_rate: 16_000,
+        };
+
+        let payload = build_dispatch_payload(&config, &call, 1_790_184_600.0);
+        assert_eq!(payload.unit_id.as_deref(), Some("720101"));
+        assert_eq!(payload.tone.as_deref(), Some("N 293"));
+
+        let mut sc_configs = HashMap::new();
+        sc_configs.insert("scanner_a".to_string(), config.scanner_a.clone());
+        let feeder = ScanScribeFeeder::new(config.feeder.clone(), sc_configs);
+        let res = feeder.dispatch_call(payload);
+        assert_eq!(res.status, "success");
+
+        let audio_path = std::path::PathBuf::from(res.audio_file.unwrap());
+        assert!(audio_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("720101"));
+        let mp3_bytes = std::fs::read(&audio_path).unwrap();
+        let (pros_meta, _) = sc_metadata::parse_pros_chunk(&mp3_bytes).expect("pros chunk present");
+        assert_eq!(pros_meta.uid, "720101");
+        assert_eq!(pros_meta.uid_number, "720101");
+        assert_eq!(pros_meta.tone, "N 293");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

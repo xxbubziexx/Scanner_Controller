@@ -124,6 +124,8 @@ impl Transport for SerialTransport {
         // Wait 40ms for pipelined multi-command response to begin arriving (drivers/bcd996p2.py:109)
         thread::sleep(Duration::from_millis(40));
 
+        let is_gsi = cmd.contains("GSI,");
+        let mut gsi_wait_iters = 0u8;
         let mut collected = Vec::with_capacity(512);
         loop {
             match port.bytes_to_read() {
@@ -137,7 +139,22 @@ impl Transport for SerialTransport {
                         _ => break,
                     }
                 }
-                _ => break,
+                _ => {
+                    if is_gsi
+                        && gsi_wait_iters < 6
+                        && collected
+                            .windows(b"<ScannerInfo".len())
+                            .any(|w| w == b"<ScannerInfo")
+                        && !collected
+                            .windows(b"</ScannerInfo>".len())
+                            .any(|w| w == b"</ScannerInfo>")
+                    {
+                        gsi_wait_iters += 1;
+                        thread::sleep(Duration::from_millis(15));
+                        continue;
+                    }
+                    break;
+                }
             }
         }
 

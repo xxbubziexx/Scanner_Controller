@@ -492,3 +492,20 @@ This living document is the **shared memory** between AI models, human developer
 - **Gotchas / Warnings for Next Model:**
   - None.
 - **Next Tasks / Unfinished Work:** None.
+
+### 2026-12-06 20:04 | Claude / Antigravity (Windows Dev Workstation)
+- **Phase:** Metadata Fix — End-to-End Scanner Unit ID (`UID` / `UID#` / `%U1`–`%U3`) Extraction, Merge, and Plumb
+- **Work Performed:**
+  - Added optional `unit_id_name: Option<String>` (`skip_serializing_if = "Option::is_none"`) to `ScannerStatus` in [`crates/sc-core/src/status.rs`](crates/sc-core/src/status.rs) and cleared it alongside `unit_id` in [`crates/sc-drivers/src/parse_util.rs`](crates/sc-drivers/src/parse_util.rs) and [`crates/sc-engine/src/lib.rs`](crates/sc-engine/src/lib.rs).
+  - Added pure helpers `normalize_unit_id`, `normalize_xml_tgid`, and `extract_uid_from_display_lines` in [`crates/sc-drivers/src/parse_util.rs`](crates/sc-drivers/src/parse_util.rs) (re-exported in [`crates/sc-drivers/src/lib.rs`](crates/sc-drivers/src/lib.rs)) with unit tests covering `UID:` / `ID:i<digits>` / standalone DMA `i<digits>` and false-positive rejection.
+  - Fixed real-hardware `GSI,1` XML extraction (`<ScannerInfo ...>...</ScannerInfo>` with attributes), `<UnitID Name="..." U_Id="..."/>`, `<SiteFrequency Freq="...MHz"/>`, XML `TGID:` prefix stripping, LCD `UID:` fallback, and idle `unit_id`/`unit_id_name` clearing in [`crates/sc-drivers/src/hp.rs`](crates/sc-drivers/src/hp.rs), plus `</ScannerInfo>` wait guard on `GSI,` serial reads in [`crates/sc-drivers/src/transport.rs`](crates/sc-drivers/src/transport.rs).
+  - Added DMA `STS` UID extraction (`UID:` / `ID:i<digits>` / `i<digits>`) and idle clearing in [`crates/sc-drivers/src/dma.rs`](crates/sc-drivers/src/dma.rs), plus driver unit tests in [`crates/sc-drivers/src/lib.rs`](crates/sc-drivers/src/lib.rs).
+  - Added non-destructive `merge_session_status` in [`crates/sc-audio/src/stream.rs`](crates/sc-audio/src/stream.rs) (re-exported in [`crates/sc-audio/src/lib.rs`](crates/sc-audio/src/lib.rs)) and updated `on_squelch_open` so mid-call UID updates are preserved without later polls clobbering `unit_id` or `unit_id_name`.
+  - Plumbed `unit_id`, `unit_id_name`, and `tone` into `CallTransmissionPayload`, `SidecarMetadata`, and `ScanScribeFeeder::build_proscan_metadata` ([`crates/sc-feeder/src/lib.rs`](crates/sc-feeder/src/lib.rs)), `build_dispatch_payload` ([`crates/sc-engine/src/lib.rs`](crates/sc-engine/src/lib.rs)), and `/api/feeder/test` ([`crates/sc-server/src/lib.rs`](crates/sc-server/src/lib.rs)), with end-to-end UID verification tests while keeping all golden fixtures byte-exact.
+- **Intentional Behaviour Deviations from Python:** Python legacy code lacked end-to-end UID/UID# metadata wiring on `CallTransmissionPayload` and DMA `STS` UID parsing; Rust now preserves and formats `UID:` (`%U1`), `UID#:` (`%U2`/`%U3`), and optional sidecar `unit_id` / `unit_id_name` when present.
+- **Live Capture Impact:** Pending VM 123 deploy.
+- **Verification Performed:**
+  - Windows gate: `cargo fmt --all -- --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace --no-fail-fast` (54 passed, 0 failed across all crates).
+- **Gotchas / Warnings for Next Model:**
+  - VM 123 (`/opt/scanner-controller/crates/sc-audio/src/stream.rs`) carries a local uncommitted `BufferSize::Fixed(2048)` hotfix for PulseAudio output; stash/pop cleanly around `git pull`.
+- **Next Tasks / Unfinished Work:** Deploy to VM 123 (`192.168.10.149`) and verify live health/metadata.

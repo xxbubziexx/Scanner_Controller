@@ -12,7 +12,8 @@ use sc_core::{normalize_frequency, ScannerConfig, ScannerStatus};
 use tracing::{debug, error, info, warn};
 
 use crate::parse_util::{
-    extract_section, now_unix_seconds, set_inactive_status, update_sts_display_lines,
+    extract_section, extract_uid_from_display_lines, normalize_unit_id, normalize_xml_tgid,
+    now_unix_seconds, set_inactive_status, update_sts_display_lines,
 };
 use crate::transport::Transport;
 
@@ -40,6 +41,20 @@ pub fn clean_display_text(text: &str) -> String {
 
 fn is_all_underscores(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b == b'_')
+}
+
+fn parse_xml_freq(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    let len = trimmed.len();
+    let without_mhz = if len >= 3 && trimmed.as_bytes()[len - 3..].eq_ignore_ascii_case(b"mhz") {
+        trimmed[..len - 3].trim()
+    } else {
+        trimmed
+    };
+    without_mhz
+        .parse::<f64>()
+        .ok()
+        .and_then(|raw_f| normalize_frequency(Some(raw_f)))
 }
 
 fn find_frequency_in_text(text: &str) -> Option<f64> {
@@ -177,6 +192,12 @@ pub fn parse_sts_fallback(res: &str, status: &mut ScannerStatus) {
         status.frequency = freq_val;
         status.tgid = tgid_val;
         status.receiving = is_receiving;
+        status.unit_id = if is_receiving {
+            extract_uid_from_display_lines(&status.display_lines, false)
+        } else {
+            None
+        };
+        status.unit_id_name = None;
         status.rssi = if rssi_val > 0 {
             rssi_val
         } else if is_receiving {
@@ -199,6 +220,8 @@ pub fn parse_sts_fallback(res: &str, status: &mut ScannerStatus) {
         status.channel_name = "Scanning...".to_string();
         status.frequency = None;
         status.tgid = None;
+        status.unit_id = None;
+        status.unit_id_name = None;
         status.receiving = false;
         status.avoided = false;
         status.rssi = 0;
@@ -249,11 +272,16 @@ pub fn parse_hp_response(res: &str, status: &mut ScannerStatus) {
             .map(|s| s.trim().to_string())
     });
 
-    // 4. Check for GSI,1 XML payload (<ScannerInfo>...</ScannerInfo>)
-    let xml_payload = res
-        .split_once("<ScannerInfo>")
-        .and_then(|(_, after)| after.split_once("</ScannerInfo>"))
-        .map(|(inner, _)| format!("<ScannerInfo>{inner}</ScannerInfo>"));
+    // 4. Check for GSI,1 XML payload (<ScannerInfo ...>...</ScannerInfo>)
+    let xml_payload = res.find("<ScannerInfo").and_then(|start| {
+        let rest = &res[start..];
+        let next_byte = rest.as_bytes().get("<ScannerInfo".len())?;
+        if *next_byte != b'>' && !next_byte.is_ascii_whitespace() {
+            return None;
+        }
+        let end_rel = rest.find("</ScannerInfo>")?;
+        Some(rest[..end_rel + "</ScannerInfo>".len()].to_string())
+    });
 
     // If GLG or XML was received, perform structured parsing
     if glg_opt.is_some() || xml_payload.is_some() {
@@ -261,11 +289,13 @@ pub fn parse_hp_response(res: &str, status: &mut ScannerStatus) {
         let mut dept_name = String::new();
         let mut chan_name = String::new();
         let mut tgid_val: Option<String> = None;
+        let mut unit_id_val: Option<String> = None;
+        let mut unit_id_name_val: Option<String> = None;
         let mut is_receiving = false;
+        let is_dma_model = DMA_MODEL_NAMES.contains(&status.model.as_str());
 
         if let Some(ref glg_str) = glg_opt {
             let glg: Vec<&str> = glg_str.split(',').map(str::trim).collect();
-            let is_dma_model = DMA_MODEL_NAMES.contains(&status.model.as_str());
 
             // Polymorphic field at index 0 (Frequency or Talkgroup)
             let item0 = if glg.is_empty() {
@@ -353,12 +383,60 @@ pub fn parse_hp_response(res: &str, status: &mut ScannerStatus) {
                                             b"Name" if !trimmed.is_empty() => {
                                                 chan_name = trimmed.to_string();
                                             }
-                                            b"TGID" if !trimmed.is_empty() => {
-                                                tgid_val = Some(trimmed.to_string());
+                                            b"TGID" => {
+                                                if let Some(tg) = normalize_xml_tgid(trimmed) {
+                                                    tgid_val = Some(tg);
+                                                }
                                             }
                                             b"Freq" if !trimmed.is_empty() => {
-                                                if let Ok(raw_f) = trimmed.parse::<f64>() {
-                                                    freq_val = normalize_frequency(Some(raw_f));
+                                                if let Some(f) = parse_xml_freq(trimmed) {
+                                                    freq_val = Some(f);
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                            b"SiteFrequency" => {
+                                for attr in e.attributes().flatten() {
+                                    if attr.key.as_ref() == b"Freq" && freq_val.is_none() {
+                                        if let Ok(val) = attr.unescape_value() {
+                                            if let Some(f) = parse_xml_freq(&val) {
+                                                freq_val = Some(f);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            b"UnitID" => {
+                                for attr in e.attributes().flatten() {
+                                    if let Ok(val) = attr.unescape_value() {
+                                        let trimmed = val.trim();
+                                        match attr.key.as_ref() {
+                                            b"U_Id" => {
+                                                if let Some(uid) = normalize_unit_id(trimmed) {
+                                                    unit_id_val = Some(uid);
+                                                }
+                                            }
+                                            b"Name"
+                                                if !trimmed.is_empty()
+                                                    && !trimmed.eq_ignore_ascii_case("NONE")
+                                                    && !trimmed.eq_ignore_ascii_case("N/A")
+                                                    && !trimmed
+                                                        .bytes()
+                                                        .all(|b| b == b'-' || b == b'_') =>
+                                            {
+                                                let is_uid_label =
+                                                    trimmed.as_bytes().get(..4).is_some_and(|p| {
+                                                        p.eq_ignore_ascii_case(b"UID:")
+                                                    });
+                                                if is_uid_label {
+                                                    if unit_id_val.is_none() {
+                                                        unit_id_val = normalize_unit_id(trimmed);
+                                                    }
+                                                } else {
+                                                    unit_id_name_val = Some(trimmed.to_string());
                                                 }
                                             }
                                             _ => {}
@@ -382,8 +460,10 @@ pub fn parse_hp_response(res: &str, status: &mut ScannerStatus) {
                                                     rssi_val = r;
                                                 }
                                             }
-                                            b"U_Id" if !trimmed.is_empty() => {
-                                                status.unit_id = Some(trimmed.to_string());
+                                            b"U_Id"
+                                                if !trimmed.is_empty() && unit_id_val.is_none() =>
+                                            {
+                                                unit_id_val = normalize_unit_id(trimmed);
                                             }
                                             _ => {}
                                         }
@@ -401,6 +481,13 @@ pub fn parse_hp_response(res: &str, status: &mut ScannerStatus) {
                     _ => {}
                 }
             }
+        }
+
+        if unit_id_name_val.is_some() && unit_id_name_val.as_deref() == unit_id_val.as_deref() {
+            unit_id_name_val = None;
+        }
+        if is_receiving && unit_id_val.is_none() {
+            unit_id_val = extract_uid_from_display_lines(&status.display_lines, is_dma_model);
         }
 
         if is_receiving && (!chan_name.is_empty() || freq_val.is_some() || tgid_val.is_some()) {
@@ -423,6 +510,8 @@ pub fn parse_hp_response(res: &str, status: &mut ScannerStatus) {
             status.channel_name.clone_from(&chan_name);
             status.frequency = freq_val;
             status.tgid = tgid_val;
+            status.unit_id = unit_id_val;
+            status.unit_id_name = unit_id_name_val;
             status.receiving = true;
             status.rssi = if rssi_val > 0 { rssi_val } else { 4 };
             status.status_line = format!("RECV: {}", status.channel_name);
@@ -436,6 +525,8 @@ pub fn parse_hp_response(res: &str, status: &mut ScannerStatus) {
             status.channel_name = "Scanning...".to_string();
             status.frequency = None;
             status.tgid = None;
+            status.unit_id = None;
+            status.unit_id_name = None;
             status.receiving = false;
             status.avoided = false;
             status.rssi = 0;

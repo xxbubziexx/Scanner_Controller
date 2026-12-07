@@ -8,7 +8,8 @@ use sc_core::{normalize_frequency, ScannerConfig, ScannerStatus};
 use tracing::{error, info, warn};
 
 use crate::parse_util::{
-    extract_section, now_unix_seconds, set_inactive_status, update_sts_display_lines,
+    extract_section, extract_uid_from_display_lines, now_unix_seconds, set_inactive_status,
+    update_sts_display_lines,
 };
 use crate::transport::Transport;
 
@@ -152,6 +153,12 @@ pub fn parse_dma_response(res: &str, status: &mut ScannerStatus) {
             status.frequency = freq_val;
             status.tgid = tgid_val;
             status.receiving = is_receiving;
+            status.unit_id = if is_receiving {
+                extract_uid_from_display_lines(&status.display_lines, true)
+            } else {
+                None
+            };
+            status.unit_id_name = None;
             if !is_receiving {
                 status.avoided = false;
             }
@@ -176,6 +183,8 @@ pub fn parse_dma_response(res: &str, status: &mut ScannerStatus) {
                 sts_parts[6].to_string()
             };
         }
+        status.unit_id = None;
+        status.unit_id_name = None;
         status.receiving = false;
         status.status_line = "SCANNING".to_string();
         status.last_update = now_unix_seconds();

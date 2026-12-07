@@ -52,12 +52,18 @@ pub struct CallTransmissionPayload {
     pub department_name: String,
     #[serde(default = "default_channel_name")]
     pub channel_name: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tgid: Option<String>,
     #[serde(default)]
     pub frequency: Option<f64>,
     #[serde(default = "default_modulation")]
     pub modulation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_id_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
     #[serde(default)]
     pub rssi: i32,
     #[serde(default)]
@@ -103,6 +109,9 @@ impl Default for CallTransmissionPayload {
             tgid: None,
             frequency: None,
             modulation: default_modulation(),
+            unit_id: None,
+            unit_id_name: None,
+            tone: None,
             rssi: 0,
             timestamp: 0.0,
             duration_seconds: 0.0,
@@ -140,6 +149,10 @@ pub struct SidecarMetadata {
     pub duration: f64,
     pub duration_seconds: f64,
     pub audio_filename: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_id_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proscan_metadata: Option<ProScanMetadataDict>,
 }
@@ -404,6 +417,29 @@ impl ScanScribeFeeder {
         let tgid_val = payload.tgid.as_deref().unwrap_or("").trim().to_string();
         let freq_str = norm_freq.map_or_else(String::new, |f| format!("{f:.4}"));
 
+        let raw_uid = payload.unit_id.as_deref().unwrap_or("").trim();
+        let uid_num = if let Some(prefix) = raw_uid.get(..4) {
+            if prefix.eq_ignore_ascii_case("UID:") || prefix.eq_ignore_ascii_case("UID ") {
+                raw_uid[4..].trim().to_string()
+            } else {
+                raw_uid.to_string()
+            }
+        } else {
+            raw_uid.to_string()
+        };
+        let uid_alias = payload
+            .unit_id_name
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let uid_primary = if uid_alias.is_empty() {
+            uid_num.clone()
+        } else {
+            uid_alias
+        };
+        let tone_val = payload.tone.as_deref().unwrap_or("").trim().to_string();
+
         // Fallback if channel name is generic or empty (feeder/scanscribe_feeder.py:170-174)
         let chan_lower = chan.to_ascii_lowercase();
         if chan.is_empty()
@@ -440,7 +476,10 @@ impl ScanScribeFeeder {
             } else {
                 payload.modulation.clone()
             },
+            tone: tone_val,
             tgid: tgid_val,
+            uid: uid_primary,
+            uid_number: uid_num,
             rssi: payload.rssi.to_string(),
             ..ProScanMetadata::default()
         }
@@ -545,6 +584,15 @@ impl ScanScribeFeeder {
         let norm_freq = normalize_frequency(payload.frequency);
         let freq_mhz = norm_freq.map_or_else(String::new, |f| format!("{f:.4}"));
 
+        let unit_id =
+            (!meta.uid_number.trim().is_empty()).then(|| meta.uid_number.trim().to_string());
+        let unit_id_name = payload
+            .unit_id_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
         SidecarMetadata {
             timestamp: payload.timestamp,
             datetime: dt.format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -568,6 +616,8 @@ impl ScanScribeFeeder {
             duration: payload.duration_seconds,
             duration_seconds: payload.duration_seconds,
             audio_filename,
+            unit_id,
+            unit_id_name,
             proscan_metadata: include_proscan_dict.then(|| ProScanMetadataDict::from(meta)),
         }
     }
@@ -1037,5 +1087,116 @@ mod tests {
         assert!(fb_audio.exists());
 
         let _ = std::fs::remove_dir_all(&fallback_dir);
+    }
+
+    #[test]
+    fn test_uid_metadata_flows_into_filename_pros_id3_and_sidecar() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "sc_feeder_uid_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let cfg = ScanScribeFeederConfig {
+            enable_feeder: true,
+            feeder_mode: FeederMode::DirectoryDrop,
+            inbox_directory: temp_dir.to_string_lossy().into_owned(),
+            audio_format: "MP3".to_string(),
+            enable_sidecar_json: true,
+            ..ScanScribeFeederConfig::default()
+        };
+
+        let mut sc_configs = HashMap::new();
+        let cfg_a = ScannerConfig {
+            id: "scanner_a".to_string(),
+            name: "Scanner A".to_string(),
+            model: ScannerModel::BCD436HP,
+            filename_template: Some("%ST_%F_%U2".to_string()),
+            tit2_template: Some("%S %TG %C %U1".to_string()),
+            ..sc_core::AppConfig::default().scanner_a
+        };
+        sc_configs.insert("scanner_a".to_string(), cfg_a);
+        let feeder = ScanScribeFeeder::new(cfg, sc_configs);
+
+        // Case 1: numeric UID without alias -> both %U1 (UID:) and %U2/%U3 (UID#:) are populated
+        let payload_num = CallTransmissionPayload {
+            scanner_id: "scanner_a".to_string(),
+            scanner_model: "BCD436HP".to_string(),
+            system_name: "MOSWIN".to_string(),
+            department_name: "Troop I".to_string(),
+            channel_name: "Dispatch 1".to_string(),
+            tgid: Some("155".to_string()),
+            frequency: Some(170.3875),
+            unit_id: Some("UID:3210085".to_string()),
+            duration_seconds: 1.5,
+            audio_pcm: Some(vec![0_u8; 3200]),
+            ..CallTransmissionPayload::default()
+        };
+
+        let res1 = feeder.dispatch_call(payload_num);
+        assert_eq!(res1.status, "success");
+        let audio1 = PathBuf::from(res1.audio_file.unwrap());
+        let sidecar1 = PathBuf::from(res1.sidecar_file.unwrap());
+        assert!(audio1
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("3210085"));
+
+        let mp3_bytes1 = std::fs::read(&audio1).unwrap();
+        assert!(mp3_bytes1
+            .windows(b"MOSWIN 155 Dispatch 1 3210085".len())
+            .any(|w| w == b"MOSWIN 155 Dispatch 1 3210085"));
+        let (parsed_pros1, _) =
+            sc_metadata::parse_pros_chunk(&mp3_bytes1).expect("pros chunk present in MP3");
+        assert_eq!(parsed_pros1.uid, "3210085");
+        assert_eq!(parsed_pros1.uid_number, "3210085");
+
+        let sidecar_val1: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sidecar1).unwrap()).unwrap();
+        assert_eq!(sidecar_val1["unit_id"], "3210085");
+        assert_eq!(sidecar_val1["proscan_metadata"]["UID"], "3210085");
+        assert_eq!(sidecar_val1["proscan_metadata"]["UID#"], "3210085");
+
+        // Case 2: numeric UID + alias -> UID: uses alias (%U1) and UID#: uses number (%U2/%U3)
+        let payload_alias = CallTransmissionPayload {
+            scanner_id: "scanner_a".to_string(),
+            scanner_model: "BCD436HP".to_string(),
+            system_name: "MOSWIN".to_string(),
+            department_name: "Fire".to_string(),
+            channel_name: "Fire Main".to_string(),
+            tgid: Some("10401".to_string()),
+            frequency: Some(853.5000),
+            unit_id: Some("3210085".to_string()),
+            unit_id_name: Some("Engine 12".to_string()),
+            duration_seconds: 1.5,
+            audio_pcm: Some(vec![0_u8; 3200]),
+            ..CallTransmissionPayload::default()
+        };
+
+        let res2 = feeder.dispatch_call(payload_alias);
+        assert_eq!(res2.status, "success");
+        let audio2 = PathBuf::from(res2.audio_file.unwrap());
+        let sidecar2 = PathBuf::from(res2.sidecar_file.unwrap());
+        let mp3_bytes2 = std::fs::read(&audio2).unwrap();
+        assert!(mp3_bytes2
+            .windows(b"MOSWIN 10401 Fire Main Engine 12".len())
+            .any(|w| w == b"MOSWIN 10401 Fire Main Engine 12"));
+        let (parsed_pros2, _) =
+            sc_metadata::parse_pros_chunk(&mp3_bytes2).expect("pros chunk present in MP3");
+        assert_eq!(parsed_pros2.uid, "Engine 12");
+        assert_eq!(parsed_pros2.uid_number, "3210085");
+
+        let sidecar_val2: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sidecar2).unwrap()).unwrap();
+        assert_eq!(sidecar_val2["unit_id"], "3210085");
+        assert_eq!(sidecar_val2["unit_id_name"], "Engine 12");
+        assert_eq!(sidecar_val2["proscan_metadata"]["UID"], "Engine 12");
+        assert_eq!(sidecar_val2["proscan_metadata"]["UID#"], "3210085");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

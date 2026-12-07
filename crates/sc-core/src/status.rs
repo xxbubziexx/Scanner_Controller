@@ -93,6 +93,8 @@ pub struct ScannerStatus {
     #[serde(default)]
     pub unit_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_id_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tone: Option<String>,
     pub status_line: String,
     #[serde(default)]
@@ -127,6 +129,7 @@ impl ScannerStatus {
             rssi: 0,
             modulation: "NFM".to_string(),
             unit_id: None,
+            unit_id_name: None,
             tone: None,
             status_line: "SCANNING".to_string(),
             avoided: false,

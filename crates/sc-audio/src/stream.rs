@@ -135,6 +135,68 @@ pub fn should_update_session_status(
     false
 }
 
+/// Non-destructively merges richer fields from `incoming` into `existing` during an active call.
+///
+/// Captures late-arriving metadata (`unit_id`, `unit_id_name`, `dept_name`, `tgid`, `frequency`,
+/// `tone`) without ever clobbering previously captured fields back to empty/`None`.
+pub fn merge_session_status(existing: &mut ScannerStatus, incoming: &ScannerStatus) {
+    if is_generic_channel(&existing.channel_name) && !is_generic_channel(&incoming.channel_name) {
+        existing.channel_name.clone_from(&incoming.channel_name);
+    }
+
+    if is_generic_system(&existing.system_name) && !is_generic_system(&incoming.system_name) {
+        existing.system_name.clone_from(&incoming.system_name);
+    }
+
+    if existing.dept_name.trim().is_empty() && !incoming.dept_name.trim().is_empty() {
+        existing.dept_name.clone_from(&incoming.dept_name);
+    }
+
+    if existing.tgid.as_deref().unwrap_or("").is_empty()
+        && incoming.tgid.as_deref().is_some_and(|s| !s.is_empty())
+    {
+        existing.tgid.clone_from(&incoming.tgid);
+    }
+
+    if existing.frequency.is_none() && incoming.frequency.is_some() {
+        existing.frequency = incoming.frequency;
+    }
+
+    if let Some(uid) = incoming.unit_id.as_deref().filter(|s| !s.is_empty()) {
+        let changed_uid = existing.unit_id.as_deref() != Some(uid);
+        existing.unit_id = Some(uid.to_string());
+        if changed_uid {
+            existing.unit_id_name = incoming
+                .unit_id_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string);
+        }
+    }
+
+    if let Some(name) = incoming
+        .unit_id_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        existing.unit_id_name = Some(name.to_string());
+    }
+
+    if existing.tone.as_deref().unwrap_or("").is_empty()
+        && incoming.tone.as_deref().is_some_and(|s| !s.is_empty())
+    {
+        existing.tone.clone_from(&incoming.tone);
+    }
+
+    if existing.modulation.trim().is_empty() && !incoming.modulation.trim().is_empty() {
+        existing.modulation.clone_from(&incoming.modulation);
+    }
+
+    if incoming.rssi > existing.rssi {
+        existing.rssi = incoming.rssi;
+    }
+}
+
 /// Returns `true` if `status` contains valid channel/system or frequency/TGID metadata.
 ///
 /// Ported from `audio/recorder.py:410-414`.
@@ -704,17 +766,13 @@ impl SingleScannerAudioStream {
         }
 
         if let Some(mut session) = guard.pending_release.take() {
-            if should_update_session_status(&session.status, status_snapshot) {
-                session.status = status_snapshot.clone();
-            }
+            merge_session_status(&mut session.status, status_snapshot);
             guard.active_session = Some(session);
             return;
         }
 
         if let Some(active) = &mut guard.active_session {
-            if should_update_session_status(&active.status, status_snapshot) {
-                active.status = status_snapshot.clone();
-            }
+            merge_session_status(&mut active.status, status_snapshot);
         } else {
             let pre_roll = guard.pre_buffer.get_preroll_bytes();
             let session =
@@ -1184,5 +1242,64 @@ impl ScannerAudioRecorder {
 impl Drop for ScannerAudioRecorder {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use sc_core::AudioChannelMode;
+
+    #[test]
+    fn test_merge_session_status_preserves_and_captures_late_uid() {
+        let stream = SingleScannerAudioStream::new(
+            "scanner_a",
+            None,
+            None,
+            AudioChannelMode::Mono,
+            16_000,
+            2.0,
+            0.5,
+            true,
+            None,
+        );
+
+        // Poll 1: squelch opens with channel & TGID, before UID decodes
+        let mut s1 = ScannerStatus::new("scanner_a", "Scanner A", "BCD436HP");
+        s1.receiving = true;
+        s1.system_name = "MOSWIN".to_string();
+        s1.channel_name = "Dispatch 1".to_string();
+        s1.tgid = Some("155".to_string());
+        s1.rssi = 3;
+        stream.on_squelch_open(&s1);
+
+        // Poll 2: UID decodes mid-call
+        let mut s2 = s1.clone();
+        s2.unit_id = Some("3210085".to_string());
+        s2.unit_id_name = Some("Engine 12".to_string());
+        s2.rssi = 5;
+        stream.on_squelch_open(&s2);
+
+        // Poll 3: later poll fills dept_name + frequency while unit_id happens to be None
+        let mut s3 = ScannerStatus::new("scanner_a", "Scanner A", "BCD436HP");
+        s3.receiving = true;
+        s3.system_name = "MOSWIN".to_string();
+        s3.dept_name = "Troop I".to_string();
+        s3.channel_name = "Dispatch 1".to_string();
+        s3.tgid = Some("155".to_string());
+        s3.frequency = Some(170.3875);
+        s3.unit_id = None;
+        s3.unit_id_name = None;
+        s3.rssi = 2;
+        stream.on_squelch_open(&s3);
+
+        let guard = stream.state.lock().unwrap();
+        let active = guard.active_session.as_ref().unwrap();
+        assert_eq!(active.status.unit_id.as_deref(), Some("3210085"));
+        assert_eq!(active.status.unit_id_name.as_deref(), Some("Engine 12"));
+        assert_eq!(active.status.dept_name, "Troop I");
+        assert_eq!(active.status.frequency, Some(170.3875));
+        assert_eq!(active.status.rssi, 5);
     }
 }
