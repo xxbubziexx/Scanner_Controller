@@ -776,6 +776,7 @@ impl<T: Transport + 'static> SyncManager<T> {
         if let Ok(mut rec) = self.audio_recorder.lock() {
             rec.set_recording_enabled(enabled);
         }
+        let _ = self.state_tx.send(self.get_full_state());
         tracing::info!(enabled, "Master call audio recording toggled");
     }
 

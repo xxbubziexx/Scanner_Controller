@@ -5,6 +5,39 @@ let availableComPorts = [];
 let availableAudioDevices = [];
 let availableOutputDevices = [];
 let clearedEventTimestamp = 0;
+let pendingConfigSaves = 0;
+let ignoreWsConfigUntilMs = 0;
+
+async function postConfigUpdate(cfg) {
+  pendingConfigSaves += 1;
+  try {
+    const res = await fetch('/api/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(cfg)
+    });
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const errText = await res.text();
+        if (errText) detail = `${detail}: ${errText}`;
+      } catch (_) {}
+      throw new Error(detail);
+    }
+    const data = await res.json();
+    if (!data || data.status !== "success") {
+      throw new Error((data && (data.detail || data.error)) || "Failed to save configuration");
+    }
+    if (data.config) {
+      if (!currentAppState) currentAppState = {};
+      currentAppState.config = data.config;
+      ignoreWsConfigUntilMs = Date.now() + 500;
+    }
+    return data.config;
+  } finally {
+    pendingConfigSaves = Math.max(0, pendingConfigSaves - 1);
+  }
+}
 
 const STANDARD_BAUDS = [115200, 57600, 38400, 19200, 9600, 4800, 2400];
 
@@ -323,23 +356,28 @@ function updateTemplatePreviews() {
   });
 }
 
-function loadAvailableComPorts(callback) {
+function loadAvailableComPorts(callback, preserveSelection = false) {
   fetch('/api/ports/available')
     .then(res => res.json())
     .then(data => {
       if (data.status === "success") {
         availableComPorts = data.ports || [];
-        populateComPortDropdowns();
+        populateComPortDropdowns(preserveSelection);
         if (callback) callback();
       }
     })
     .catch(err => console.error("Failed to load available COM ports:", err));
 }
 
-function populateComPortDropdowns() {
+function populateComPortDropdowns(preserveSelection = false) {
   const selA = document.getElementById("cfg_port_a");
   const selB = document.getElementById("cfg_port_b");
   if (!selA || !selB) return;
+
+  const prevHadA = selA.options.length > 0;
+  const prevValA = prevHadA ? selA.value : null;
+  const prevHadB = selB.options.length > 0;
+  const prevValB = prevHadB ? selB.value : null;
 
   function buildOptions(currentVal) {
     let html = `<option value="NONE" ${currentVal === "NONE" ? "selected" : ""}>NONE (Unassigned)</option>`;
@@ -349,7 +387,7 @@ function populateComPortDropdowns() {
         html += `<option value="${p.device}" ${selected}>${p.label}</option>`;
       });
     }
-    if (currentVal && !availableComPorts.some(p => p.device === currentVal) && currentVal !== "NONE") {
+    if (currentVal && !availableComPorts.some(p => p.device === currentVal) && currentVal !== "NONE" && currentVal !== "CUSTOM") {
       html = `<option value="${currentVal}" selected>${currentVal} (Configured)</option>` + html;
     }
     html += `<option value="CUSTOM">Manual / Custom Port...</option>`;
@@ -359,8 +397,17 @@ function populateComPortDropdowns() {
   const curA = currentAppState && currentAppState.config ? currentAppState.config.scanner_a.port : "NONE";
   const curB = currentAppState && currentAppState.config ? currentAppState.config.scanner_b.port : "NONE";
 
-  selA.innerHTML = buildOptions(curA);
-  selB.innerHTML = buildOptions(curB);
+  const targetA = (preserveSelection && prevHadA && prevValA) ? prevValA : curA;
+  const targetB = (preserveSelection && prevHadB && prevValB) ? prevValB : curB;
+
+  selA.innerHTML = buildOptions(targetA);
+  selB.innerHTML = buildOptions(targetB);
+  if (preserveSelection && prevHadA && prevValA && [...selA.options].some(o => o.value === prevValA)) {
+    selA.value = prevValA;
+  }
+  if (preserveSelection && prevHadB && prevValB && [...selB.options].some(o => o.value === prevValB)) {
+    selB.value = prevValB;
+  }
 
   selA.onchange = () => handlePortSelectChange('a');
   selB.onchange = () => handlePortSelectChange('b');
@@ -433,6 +480,9 @@ function connectWebSocket() {
 
     socket.onmessage = function (event) {
       const data = JSON.parse(event.data);
+      if ((pendingConfigSaves > 0 || Date.now() < ignoreWsConfigUntilMs) && currentAppState && currentAppState.config) {
+        data.config = currentAppState.config;
+      }
       currentAppState = data;
       renderUI(data);
     };
@@ -470,6 +520,9 @@ function fetchStateViaHTTP() {
   fetch('/api/state')
     .then(res => res.json())
     .then(data => {
+      if ((pendingConfigSaves > 0 || Date.now() < ignoreWsConfigUntilMs) && currentAppState && currentAppState.config) {
+        data.config = currentAppState.config;
+      }
       currentAppState = data;
       renderUI(data);
     })
@@ -976,18 +1029,16 @@ function applyAutoDetectedPort(port, baudRate, detectedModel, targetScannerId) {
 
   target.port = port;
   target.enabled = true;
-  if (baudRate > 0) target.baud_rate = baudRate;
+  target.baud_rate = baudRate > 0 ? baudRate : (target.baud_rate || 115200);
   if (detectedModel) target.model = detectedModel;
   target.connection_mode = "SERIAL";
 
-  fetch('/api/config', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(cfg)
-  }).then(() => {
-    closeAutoDetectModal();
-    alert(`Assigned ${port} (${detectedModel || 'Serial'}) to ${targetScannerId.toUpperCase()}!`);
-  });
+  postConfigUpdate(cfg)
+    .then(() => {
+      closeAutoDetectModal();
+      alert(`Assigned ${port} (${detectedModel || 'Serial'}) to ${targetScannerId.toUpperCase()}!`);
+    })
+    .catch(err => console.error("Failed to save auto-detected port:", err));
 }
 
 function runLANDiscovery() {
@@ -1040,14 +1091,12 @@ function applyLANScanner(ipHost, detectedModel, targetScannerId) {
   target.connection_mode = "IP";
   if (detectedModel) target.model = detectedModel;
 
-  fetch('/api/config', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(cfg)
-  }).then(() => {
-    closeAutoDetectModal();
-    alert(`Assigned IP ${ipHost} to ${targetScannerId.toUpperCase()}!`);
-  });
+  postConfigUpdate(cfg)
+    .then(() => {
+      closeAutoDetectModal();
+      alert(`Assigned IP ${ipHost} to ${targetScannerId.toUpperCase()}!`);
+    })
+    .catch(err => console.error("Failed to save LAN scanner:", err));
 }
 
 function sendSkip(scannerId) {
@@ -1075,11 +1124,7 @@ function toggleMasterRecord(enabled) {
   if (!currentAppState || !currentAppState.config) return;
   const updated = JSON.parse(JSON.stringify(currentAppState.config));
   updated.feeder.enable_feeder = enabled;
-  fetch('/api/config', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(updated)
-  });
+  postConfigUpdate(updated).catch(err => console.error("Failed to toggle recording:", err));
 }
 
 function toggleCardScannerEnabled(scannerId, enabled) {
@@ -1090,11 +1135,7 @@ function toggleCardScannerEnabled(scannerId, enabled) {
   } else {
     updated.scanner_b.enabled = enabled;
   }
-  fetch('/api/config', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(updated)
-  });
+  postConfigUpdate(updated).catch(err => console.error("Failed to toggle scanner:", err));
 }
 
 function toggleCardAudioEnabled(scannerId, enabled) {
@@ -1105,11 +1146,7 @@ function toggleCardAudioEnabled(scannerId, enabled) {
   } else {
     updated.scanner_b.audio_enabled = enabled;
   }
-  fetch('/api/config', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(updated)
-  });
+  postConfigUpdate(updated).catch(err => console.error("Failed to toggle audio:", err));
 }
 
 function previewLoopbackVolume(val) {
@@ -1145,11 +1182,7 @@ function updateLoopbackControls() {
   if (lbPan) updated.audio_loopback.pan_mode = lbPan.value;
   if (lbVol) updated.audio_loopback.volume = Math.round(parseFloat(lbVol.value)) / 100.0;
 
-  fetch('/api/config', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(updated)
-  });
+  postConfigUpdate(updated).catch(err => console.error("Failed to update loopback controls:", err));
 }
 
 function updateEngineRules() {
@@ -1173,114 +1206,143 @@ function updateEngineRules() {
       if (!isNaN(a) && a >= 1) updated.sync.auto_release_seconds = a;
     }
 
-    fetch('/api/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(updated)
-    });
+    postConfigUpdate(updated).catch(err => console.error("Failed to update engine rules:", err));
+  }
+}
+
+function populateSettingsFormFromConfig(cfg) {
+  const scA = (currentAppState && currentAppState.scanner_a) || {};
+  const scB = (currentAppState && currentAppState.scanner_b) || {};
+
+  const chkA = document.getElementById("cfg_enabled_a");
+  const chkB = document.getElementById("cfg_enabled_b");
+  if (chkA) chkA.checked = cfg.scanner_a.enabled !== false;
+  if (chkB) chkB.checked = cfg.scanner_b.enabled !== false;
+  syncSettingsEnablePill('a');
+  syncSettingsEnablePill('b');
+
+  const dmA = document.getElementById("cfg_detected_model_a");
+  const dmB = document.getElementById("cfg_detected_model_b");
+  if (dmA) {
+    dmA.innerText = scA.connected && scA.model
+      ? `${scA.model} (Auto-detected)`
+      : `${cfg.scanner_a.model || 'Auto-detected on connect'}`;
+  }
+  if (dmB) {
+    dmB.innerText = scB.connected && scB.model
+      ? `${scB.model} (Auto-detected)`
+      : `${cfg.scanner_b.model || 'Auto-detected on connect'}`;
+  }
+
+  document.getElementById("cfg_mode_a").value = cfg.scanner_a.connection_mode;
+  if (document.getElementById("cfg_lockout_a")) {
+    document.getElementById("cfg_lockout_a").value = cfg.scanner_a.lockout_method || "KEYPRESS";
+  }
+
+  document.getElementById("cfg_mode_b").value = cfg.scanner_b.connection_mode;
+  if (document.getElementById("cfg_lockout_b")) {
+    document.getElementById("cfg_lockout_b").value = cfg.scanner_b.lockout_method || "KEYPRESS";
+  }
+
+  populateComPortDropdowns(false);
+  populateBaudDropdown('a', cfg.scanner_a.baud_rate);
+  populateBaudDropdown('b', cfg.scanner_b.baud_rate);
+
+  const portA = cfg.scanner_a.connection_mode === "IP"
+    ? (cfg.scanner_a.ip_host || "127.0.0.1")
+    : cfg.scanner_a.port;
+  const portB = cfg.scanner_b.connection_mode === "IP"
+    ? (cfg.scanner_b.ip_host || "127.0.0.1")
+    : cfg.scanner_b.port;
+
+  const selA = document.getElementById("cfg_port_a");
+  const customA = document.getElementById("cfg_custom_port_a");
+  if (cfg.scanner_a.connection_mode === "IP") {
+    customA.value = portA;
+  } else if ([...selA.options].some(o => o.value === portA)) {
+    selA.value = portA;
+    customA.style.display = "none";
+  } else {
+    selA.value = "CUSTOM";
+    customA.value = portA;
+    customA.style.display = "block";
+  }
+
+  const selB = document.getElementById("cfg_port_b");
+  const customB = document.getElementById("cfg_custom_port_b");
+  if (cfg.scanner_b.connection_mode === "IP") {
+    customB.value = portB;
+  } else if ([...selB.options].some(o => o.value === portB)) {
+    selB.value = portB;
+    customB.style.display = "none";
+  } else {
+    selB.value = "CUSTOM";
+    customB.value = portB;
+    customB.style.display = "block";
+  }
+
+  toggleConnectionModeUI('a');
+  toggleConnectionModeUI('b');
+
+  document.getElementById("cfg_filename_template_a").value = cfg.scanner_a.filename_template || "%DT - %S - %C (%TG)";
+  document.getElementById("cfg_tit2_template_a").value = cfg.scanner_a.tit2_template || "%C (%TG)";
+  document.getElementById("cfg_filename_template_b").value = cfg.scanner_b.filename_template || "%DT - %S - %C (%TG)";
+  document.getElementById("cfg_tit2_template_b").value = cfg.scanner_b.tit2_template || "%C (%TG)";
+
+  if (cfg.feeder) {
+    const outDirEl = document.getElementById("cfg_output_dir");
+    if (outDirEl) outDirEl.value = cfg.feeder.inbox_directory || "";
+    document.getElementById("cfg_feeder_format").value = cfg.feeder.audio_format || "MP3";
+    document.getElementById("cfg_feeder_sample_rate").value = String(cfg.feeder.sample_rate || 16000);
+    document.getElementById("cfg_feeder_proscan_tags").checked = cfg.feeder.enable_proscan_tags !== false;
+    document.getElementById("cfg_feeder_sidecar_json").checked = cfg.feeder.enable_sidecar_json !== false;
+  }
+
+  populateAudioDeviceDropdowns(false);
+  updateTemplatePreviews();
+}
+
+function setSettingsSaveError(msg) {
+  const errEl = document.getElementById("settingsSaveError");
+  if (!errEl) return;
+  if (msg) {
+    errEl.innerText = msg;
+    errEl.style.display = "block";
+  } else {
+    errEl.innerText = "";
+    errEl.style.display = "none";
   }
 }
 
 function openSettingsModal() {
   const modal = document.getElementById("settingsModal");
   if (!modal) return;
+  setSettingsSaveError("");
+  const saveBtn = document.getElementById("saveSettingsBtn");
+  if (saveBtn) {
+    saveBtn.disabled = false;
+    saveBtn.innerText = "Save & Apply";
+  }
+
   modal.classList.add("active");
   switchSettingsTab("scannerA");
 
-  loadAvailableComPorts(() => {
-    if (currentAppState && currentAppState.config) {
-      const cfg = currentAppState.config;
-      const scA = currentAppState.scanner_a || {};
-      const scB = currentAppState.scanner_b || {};
+  if (currentAppState && currentAppState.config) {
+    populateSettingsFormFromConfig(currentAppState.config);
+  } else {
+    fetch('/api/config')
+      .then(res => res.json())
+      .then(cfg => {
+        if (!currentAppState) currentAppState = {};
+        currentAppState.config = cfg;
+        populateSettingsFormFromConfig(cfg);
+      })
+      .catch(err => setSettingsSaveError(`Failed to load configuration: ${err.message}`));
+  }
 
-      const chkA = document.getElementById("cfg_enabled_a");
-      const chkB = document.getElementById("cfg_enabled_b");
-      if (chkA) chkA.checked = cfg.scanner_a.enabled !== false;
-      if (chkB) chkB.checked = cfg.scanner_b.enabled !== false;
-      syncSettingsEnablePill('a');
-      syncSettingsEnablePill('b');
-
-      const dmA = document.getElementById("cfg_detected_model_a");
-      const dmB = document.getElementById("cfg_detected_model_b");
-      if (dmA) {
-        dmA.innerText = scA.connected && scA.model
-          ? `${scA.model} (Auto-detected)`
-          : `${cfg.scanner_a.model || 'Auto-detected on connect'}`;
-      }
-      if (dmB) {
-        dmB.innerText = scB.connected && scB.model
-          ? `${scB.model} (Auto-detected)`
-          : `${cfg.scanner_b.model || 'Auto-detected on connect'}`;
-      }
-
-      document.getElementById("cfg_mode_a").value = cfg.scanner_a.connection_mode;
-      if (document.getElementById("cfg_lockout_a")) {
-        document.getElementById("cfg_lockout_a").value = cfg.scanner_a.lockout_method || "KEYPRESS";
-      }
-
-      document.getElementById("cfg_mode_b").value = cfg.scanner_b.connection_mode;
-      if (document.getElementById("cfg_lockout_b")) {
-        document.getElementById("cfg_lockout_b").value = cfg.scanner_b.lockout_method || "KEYPRESS";
-      }
-
-      populateComPortDropdowns();
-      populateBaudDropdown('a', cfg.scanner_a.baud_rate);
-      populateBaudDropdown('b', cfg.scanner_b.baud_rate);
-
-      const portA = cfg.scanner_a.connection_mode === "IP"
-        ? (cfg.scanner_a.ip_host || "127.0.0.1")
-        : cfg.scanner_a.port;
-      const portB = cfg.scanner_b.connection_mode === "IP"
-        ? (cfg.scanner_b.ip_host || "127.0.0.1")
-        : cfg.scanner_b.port;
-
-      const selA = document.getElementById("cfg_port_a");
-      const customA = document.getElementById("cfg_custom_port_a");
-      if (cfg.scanner_a.connection_mode === "IP") {
-        customA.value = portA;
-      } else if ([...selA.options].some(o => o.value === portA)) {
-        selA.value = portA;
-        customA.style.display = "none";
-      } else {
-        selA.value = "CUSTOM";
-        customA.value = portA;
-        customA.style.display = "block";
-      }
-
-      const selB = document.getElementById("cfg_port_b");
-      const customB = document.getElementById("cfg_custom_port_b");
-      if (cfg.scanner_b.connection_mode === "IP") {
-        customB.value = portB;
-      } else if ([...selB.options].some(o => o.value === portB)) {
-        selB.value = portB;
-        customB.style.display = "none";
-      } else {
-        selB.value = "CUSTOM";
-        customB.value = portB;
-        customB.style.display = "block";
-      }
-
-      toggleConnectionModeUI('a');
-      toggleConnectionModeUI('b');
-
-      document.getElementById("cfg_filename_template_a").value = cfg.scanner_a.filename_template || "%DT - %S - %C (%TG)";
-      document.getElementById("cfg_tit2_template_a").value = cfg.scanner_a.tit2_template || "%C (%TG)";
-      document.getElementById("cfg_filename_template_b").value = cfg.scanner_b.filename_template || "%DT - %S - %C (%TG)";
-      document.getElementById("cfg_tit2_template_b").value = cfg.scanner_b.tit2_template || "%C (%TG)";
-
-      if (cfg.feeder) {
-        const outDirEl = document.getElementById("cfg_output_dir");
-        if (outDirEl) outDirEl.value = cfg.feeder.inbox_directory || "";
-        document.getElementById("cfg_feeder_format").value = cfg.feeder.audio_format || "MP3";
-        document.getElementById("cfg_feeder_sample_rate").value = String(cfg.feeder.sample_rate || 16000);
-        document.getElementById("cfg_feeder_proscan_tags").checked = cfg.feeder.enable_proscan_tags !== false;
-        document.getElementById("cfg_feeder_sidecar_json").checked = cfg.feeder.enable_sidecar_json !== false;
-      }
-
-      updateTemplatePreviews();
-      loadAudioDevices(false);
-    }
-  });
+  // Refresh port & audio device dropdowns in the background without overwriting user template/baud edits
+  loadAvailableComPorts(null, true);
+  loadAudioDevices(false, true);
 }
 
 function closeSettingsModal() {
@@ -1321,47 +1383,73 @@ function extractAudioSelection(selectEl) {
   };
 }
 
-function saveConfiguration(event) {
+async function saveConfiguration(event) {
   event.preventDefault();
 
-  if (!currentAppState || !currentAppState.config) return;
+  if (!currentAppState || !currentAppState.config) {
+    setSettingsSaveError("Configuration has not loaded yet. Wait a moment and try again.");
+    return;
+  }
+
+  setSettingsSaveError("");
+  const saveBtn = document.getElementById("saveSettingsBtn");
+  if (saveBtn) {
+    saveBtn.disabled = true;
+    saveBtn.innerText = "Saving...";
+  }
 
   const cfg = JSON.parse(JSON.stringify(currentAppState.config));
 
   cfg.scanner_a.enabled = document.getElementById("cfg_enabled_a").checked;
   cfg.scanner_a.connection_mode = document.getElementById("cfg_mode_a").value;
-  const epA = getSelectedPortOrHost('a');
-  if (epA.isIp) {
-    cfg.scanner_a.ip_host = epA.value;
-  } else {
-    cfg.scanner_a.port = epA.value;
+  if (document.getElementById("cfg_port_a").options.length > 0) {
+    const epA = getSelectedPortOrHost('a');
+    if (epA.isIp) {
+      cfg.scanner_a.ip_host = epA.value;
+    } else {
+      cfg.scanner_a.port = epA.value;
+    }
   }
-  cfg.scanner_a.baud_rate = parseInt(document.getElementById("cfg_baud_a").value, 10);
-  cfg.scanner_a.lockout_method = document.getElementById("cfg_lockout_a").value;
+  const parsedBaudA = parseInt(document.getElementById("cfg_baud_a").value, 10);
+  cfg.scanner_a.baud_rate = Number.isFinite(parsedBaudA) && parsedBaudA > 0
+    ? parsedBaudA
+    : (cfg.scanner_a.baud_rate || 115200);
+  cfg.scanner_a.lockout_method = document.getElementById("cfg_lockout_a").value || cfg.scanner_a.lockout_method || "KEYPRESS";
 
   cfg.scanner_b.enabled = document.getElementById("cfg_enabled_b").checked;
   cfg.scanner_b.connection_mode = document.getElementById("cfg_mode_b").value;
-  const epB = getSelectedPortOrHost('b');
-  if (epB.isIp) {
-    cfg.scanner_b.ip_host = epB.value;
-  } else {
-    cfg.scanner_b.port = epB.value;
+  if (document.getElementById("cfg_port_b").options.length > 0) {
+    const epB = getSelectedPortOrHost('b');
+    if (epB.isIp) {
+      cfg.scanner_b.ip_host = epB.value;
+    } else {
+      cfg.scanner_b.port = epB.value;
+    }
   }
-  cfg.scanner_b.baud_rate = parseInt(document.getElementById("cfg_baud_b").value, 10);
-  cfg.scanner_b.lockout_method = document.getElementById("cfg_lockout_b").value;
+  const parsedBaudB = parseInt(document.getElementById("cfg_baud_b").value, 10);
+  cfg.scanner_b.baud_rate = Number.isFinite(parsedBaudB) && parsedBaudB > 0
+    ? parsedBaudB
+    : (cfg.scanner_b.baud_rate || 115200);
+  cfg.scanner_b.lockout_method = document.getElementById("cfg_lockout_b").value || cfg.scanner_b.lockout_method || "KEYPRESS";
 
-  // Audio Capture Selections (Name-first)
-  const audA = extractAudioSelection(document.getElementById("cfg_audio_dev_a"));
-  cfg.scanner_a.audio_enabled = audA.enabled;
-  cfg.scanner_a.audio_device_index = audA.index;
-  cfg.scanner_a.audio_device_name = audA.name;
-  cfg.scanner_a.audio_channel = document.getElementById("cfg_audio_ch_a").value;
+  // Audio Capture Selections (Name-first; skip if dropdown options have not loaded yet)
+  const devElA = document.getElementById("cfg_audio_dev_a");
+  if (devElA && devElA.options.length > 0) {
+    const audA = extractAudioSelection(devElA);
+    cfg.scanner_a.audio_enabled = audA.enabled;
+    cfg.scanner_a.audio_device_index = audA.index;
+    cfg.scanner_a.audio_device_name = audA.name;
+  }
+  cfg.scanner_a.audio_channel = document.getElementById("cfg_audio_ch_a").value || cfg.scanner_a.audio_channel || "MONO";
 
-  const audB = extractAudioSelection(document.getElementById("cfg_audio_dev_b"));
-  cfg.scanner_b.audio_enabled = audB.enabled;
-  cfg.scanner_b.audio_device_index = audB.index;
-  cfg.scanner_b.audio_device_name = audB.name;
-  cfg.scanner_b.audio_channel = document.getElementById("cfg_audio_ch_b").value;
+  const devElB = document.getElementById("cfg_audio_dev_b");
+  if (devElB && devElB.options.length > 0) {
+    const audB = extractAudioSelection(devElB);
+    cfg.scanner_b.audio_enabled = audB.enabled;
+    cfg.scanner_b.audio_device_index = audB.index;
+    cfg.scanner_b.audio_device_name = audB.name;
+  }
+  cfg.scanner_b.audio_channel = document.getElementById("cfg_audio_ch_b").value || cfg.scanner_b.audio_channel || "MONO";
 
   // Templates
   cfg.scanner_a.filename_template = document.getElementById("cfg_filename_template_a").value.trim() || "%DT - %S - %C (%TG)";
@@ -1371,8 +1459,11 @@ function saveConfiguration(event) {
 
   if (cfg.feeder) {
     cfg.feeder.feeder_mode = "DIRECTORY_DROP";
-    cfg.feeder.audio_format = document.getElementById("cfg_feeder_format").value;
-    cfg.feeder.sample_rate = parseInt(document.getElementById("cfg_feeder_sample_rate").value, 10);
+    cfg.feeder.audio_format = document.getElementById("cfg_feeder_format").value || cfg.feeder.audio_format || "MP3";
+    const parsedRate = parseInt(document.getElementById("cfg_feeder_sample_rate").value, 10);
+    cfg.feeder.sample_rate = Number.isFinite(parsedRate) && parsedRate > 0
+      ? parsedRate
+      : (cfg.feeder.sample_rate || 16000);
     const outDirEl = document.getElementById("cfg_output_dir");
     if (outDirEl) {
       cfg.feeder.inbox_directory = outDirEl.value.trim();
@@ -1381,23 +1472,28 @@ function saveConfiguration(event) {
     cfg.feeder.enable_sidecar_json = document.getElementById("cfg_feeder_sidecar_json").checked;
   }
 
-  fetch('/api/config', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(cfg)
-  }).then(() => {
+  try {
+    await postConfigUpdate(cfg);
     closeSettingsModal();
-  });
+  } catch (err) {
+    console.error("Failed to save configuration:", err);
+    setSettingsSaveError(`Failed to save configuration (${err.message})`);
+  } finally {
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.innerText = "Save & Apply";
+    }
+  }
 }
 
-function loadAudioDevices(forceRefresh) {
+function loadAudioDevices(forceRefresh, preserveSelection = false) {
   const qs = forceRefresh ? "?refresh=true" : "";
   fetch(`/api/audio/devices${qs}`)
     .then(res => res.json())
     .then(data => {
       if (data.status === "success") {
         availableAudioDevices = data.devices || [];
-        populateAudioDeviceDropdowns();
+        populateAudioDeviceDropdowns(preserveSelection);
       }
     })
     .catch(err => console.error("Failed to load audio devices:", err));
@@ -1471,10 +1567,15 @@ function populateAudioOutputDropdown() {
   selectDeviceOptionByNameOrIndex(sel, curName, curIdx, "");
 }
 
-function populateAudioDeviceDropdowns() {
+function populateAudioDeviceDropdowns(preserveSelection = false) {
   const selA = document.getElementById("cfg_audio_dev_a");
   const selB = document.getElementById("cfg_audio_dev_b");
   if (!selA || !selB) return;
+
+  const prevHadA = selA.options.length > 0;
+  const prevValA = prevHadA ? selA.value : null;
+  const prevHadB = selB.options.length > 0;
+  const prevValB = prevHadB ? selB.value : null;
 
   function buildAudioOptions(curName, curIdx, isEnabled) {
     let html = `<option value="DISABLED" ${!isEnabled ? "selected" : ""}>Disabled / No Audio Capture</option>`;
@@ -1497,22 +1598,28 @@ function populateAudioDeviceDropdowns() {
   selA.innerHTML = buildAudioOptions(cfgA.audio_device_name, cfgA.audio_device_index, cfgA.audio_enabled !== false);
   selB.innerHTML = buildAudioOptions(cfgB.audio_device_name, cfgB.audio_device_index, cfgB.audio_enabled !== false);
 
-  if (cfgA.audio_enabled === false) {
+  if (preserveSelection && prevHadA && [...selA.options].some(o => o.value === prevValA)) {
+    selA.value = prevValA;
+  } else if (cfgA.audio_enabled === false) {
     selA.value = "DISABLED";
   } else {
     selectDeviceOptionByNameOrIndex(selA, cfgA.audio_device_name, cfgA.audio_device_index, "");
   }
 
-  if (cfgB.audio_enabled === false) {
+  if (preserveSelection && prevHadB && [...selB.options].some(o => o.value === prevValB)) {
+    selB.value = prevValB;
+  } else if (cfgB.audio_enabled === false) {
     selB.value = "DISABLED";
   } else {
     selectDeviceOptionByNameOrIndex(selB, cfgB.audio_device_name, cfgB.audio_device_index, "");
   }
 
-  const chA = document.getElementById("cfg_audio_ch_a");
-  const chB = document.getElementById("cfg_audio_ch_b");
-  if (chA && cfgA.audio_channel) chA.value = cfgA.audio_channel;
-  if (chB && cfgB.audio_channel) chB.value = cfgB.audio_channel;
+  if (!preserveSelection) {
+    const chA = document.getElementById("cfg_audio_ch_a");
+    const chB = document.getElementById("cfg_audio_ch_b");
+    if (chA && cfgA.audio_channel) chA.value = cfgA.audio_channel;
+    if (chB && cfgB.audio_channel) chB.value = cfgB.audio_channel;
+  }
 }
 
 window.addEventListener("DOMContentLoaded", () => {

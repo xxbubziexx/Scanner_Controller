@@ -17,8 +17,7 @@ use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use rust_embed::RustEmbed;
 use sc_audio::{
-    list_audio_input_devices, list_audio_input_devices_cached, list_audio_output_devices,
-    list_audio_output_devices_cached, AudioDeviceInfo,
+    list_audio_input_devices_cached, list_audio_output_devices_cached, AudioDeviceInfo,
 };
 use sc_core::{AppConfig, ConnectionMode, PriorityMode, ScanScribeFeederConfig, ScannerModel};
 use sc_discovery::{
@@ -80,11 +79,19 @@ impl<T: Transport + Send + 'static> ServerState<T> {
                 let _ = std::fs::copy(path, &bak_path);
             }
         }
-        if let Err(err) = config
-            .to_json_string()
-            .and_then(|json| std::fs::write(path, json).map_err(sc_core::ConfigError::from))
-        {
-            tracing::error!(path = %path.display(), error = %err, "Failed to save config.json");
+        match config.to_json_string() {
+            Ok(json) => {
+                let tmp_path = path.with_extension("json.tmp");
+                let write_res = std::fs::write(&tmp_path, &json)
+                    .and_then(|()| std::fs::rename(&tmp_path, path))
+                    .or_else(|_| std::fs::write(path, &json));
+                if let Err(err) = write_res {
+                    tracing::error!(path = %path.display(), error = %err, "Failed to save config.json");
+                }
+            }
+            Err(err) => {
+                tracing::error!(path = %path.display(), error = %err, "Failed to serialize config.json");
+            }
         }
     }
 }
@@ -149,7 +156,7 @@ fn enrich_scanner_model_from_ports(
 /// Keeps `audio_device_name`/`output_device_name` synchronized with enumerated devices
 /// (`Plan/phase_7_packaging_and_cutover.md` §2) without clobbering saved names when temporarily absent.
 pub fn enrich_config_device_names(config: &mut AppConfig) {
-    let inputs = list_audio_input_devices();
+    let inputs = list_audio_input_devices_cached(false);
     sync_device_name_and_index(
         &inputs,
         &mut config.scanner_a.audio_device_name,
@@ -166,7 +173,7 @@ pub fn enrich_config_device_names(config: &mut AppConfig) {
         &mut config.feeder.audio_device_index,
     );
 
-    let outputs = list_audio_output_devices();
+    let outputs = list_audio_output_devices_cached(false);
     sync_device_name_and_index(
         &outputs,
         &mut config.audio_loopback.output_device_name,
@@ -310,9 +317,16 @@ async fn handle_update_config<T: Transport + Send + 'static>(
         enrich_scanner_model_from_ports(&ports, &mut new_config.scanner_a);
         enrich_scanner_model_from_ports(&ports, &mut new_config.scanner_b);
     }
-    state.save_config_if_configured(&mut new_config);
     let mgr = state.sync_manager.lock().await;
+    state.save_config_if_configured(&mut new_config);
     mgr.update_config(new_config.clone());
+    tracing::info!(
+        scanner_a_fn = ?new_config.scanner_a.filename_template,
+        scanner_a_tit2 = ?new_config.scanner_a.tit2_template,
+        scanner_b_fn = ?new_config.scanner_b.filename_template,
+        scanner_b_tit2 = ?new_config.scanner_b.tit2_template,
+        "Saved and applied updated configuration"
+    );
     Json(json!({
         "status": "success",
         "config": new_config
@@ -943,5 +957,142 @@ mod tests {
                 .unwrap();
         assert_eq!(model_json["status"], "success");
         assert_eq!(model_json["model"], "SDS100");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn test_post_config_updates_templates_on_disk_and_live_dispatch() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "sc_server_cfg_save_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let inbox_dir = temp_dir.join("inbox");
+        std::fs::create_dir_all(&inbox_dir).unwrap();
+        let cfg_path = temp_dir.join("config.json");
+
+        let mut cfg = AppConfig::default();
+        cfg.feeder.enable_feeder = true;
+        cfg.feeder.feeder_mode = sc_core::FeederMode::DirectoryDrop;
+        cfg.feeder.inbox_directory = inbox_dir.to_string_lossy().into_owned();
+        cfg.feeder.audio_format = "MP3".to_string();
+        cfg.feeder.sample_rate = 16_000;
+
+        let mgr: SyncManager<ReplayTransport> = SyncManager::with_drivers(cfg.clone(), None, None);
+        let state = ServerState::new(mgr, Some(cfg_path.clone()));
+        let app = build_router(Arc::clone(&state));
+
+        let mut updated_cfg = cfg;
+        updated_cfg.scanner_a.filename_template = Some("%S_%C_%U2".to_string());
+        updated_cfg.scanner_a.tit2_template = Some("%TG %C".to_string());
+        let body_str = serde_json::to_string(&updated_cfg).unwrap();
+
+        let post_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body_str))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_resp.status(), StatusCode::OK);
+        let post_json: Value =
+            serde_json::from_slice(&post_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(post_json["status"], "success");
+        assert_eq!(
+            post_json["config"]["scanner_a"]["filename_template"],
+            "%S_%C_%U2"
+        );
+        assert_eq!(post_json["config"]["scanner_a"]["tit2_template"], "%TG %C");
+
+        // Verify persisted on disk
+        let disk_cfg =
+            AppConfig::from_json_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(
+            disk_cfg.scanner_a.filename_template.as_deref(),
+            Some("%S_%C_%U2")
+        );
+        assert_eq!(disk_cfg.scanner_a.tit2_template.as_deref(), Some("%TG %C"));
+
+        // Verify GET /api/config & GET /api/state reflect the update immediately
+        let get_cfg_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/config")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let get_cfg_json: Value =
+            serde_json::from_slice(&get_cfg_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(get_cfg_json["scanner_a"]["filename_template"], "%S_%C_%U2");
+        assert_eq!(get_cfg_json["scanner_a"]["tit2_template"], "%TG %C");
+
+        let get_state_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/state")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let get_state_json: Value = serde_json::from_slice(
+            &get_state_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            get_state_json["config"]["scanner_a"]["filename_template"],
+            "%S_%C_%U2"
+        );
+
+        // Verify live dispatch uses the newly saved templates right away
+        let mut status = sc_core::ScannerStatus::new("scanner_a", "Scanner A", "BCD436HP");
+        status.system_name = "MOSWIN".to_string();
+        status.channel_name = "Dispatch 1".to_string();
+        status.tgid = Some("155".to_string());
+        status.unit_id = Some("3210085".to_string());
+
+        let call = sc_audio::CompletedCall {
+            scanner_id: "scanner_a".to_string(),
+            status,
+            pcm_bytes: vec![0_u8; 32_000],
+            duration_seconds: 1.0,
+            sample_rate: 16_000,
+        };
+        let dispatch_res = state
+            .sync_manager
+            .lock()
+            .await
+            .dispatch_completed_call_sync(&call);
+        assert_eq!(dispatch_res.status, "success");
+
+        let audio_path = PathBuf::from(dispatch_res.audio_file.unwrap());
+        assert!(audio_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("MOSWIN_Dispatch 1_3210085"));
+        let mp3_bytes = std::fs::read(&audio_path).unwrap();
+        assert!(mp3_bytes
+            .windows(b"155 Dispatch 1".len())
+            .any(|w| w == b"155 Dispatch 1"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

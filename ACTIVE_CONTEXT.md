@@ -511,3 +511,19 @@ This living document is the **shared memory** between AI models, human developer
   - On VM 123, the live Rust binary runs under the **user** systemd unit (`/home/user/.config/systemd/user/scanscribe-scanner.service`, managed via `XDG_RUNTIME_DIR=/run/user/1000 systemctl --user ...`), while `/etc/systemd/system/scanscribe-scanner.service` is the disabled Python legacy unit — always restart `--user`!
   - VM 123 (`/opt/scanner-controller/crates/sc-audio/src/stream.rs`) still carries the local uncommitted `BufferSize::Fixed(2048)` hotfix for PulseAudio output; stash/pop cleanly around `git pull`.
 - **Next Tasks / Unfinished Work:** None.
+
+### 2026-12-06 21:09 | Claude / Antigravity (Windows Dev Workstation)
+- **Phase:** Settings Persistence Fix — Eliminate Async Overwrite Race & Stale Config Reverts for Filename/TIT2 Patterns
+- **Work Performed:**
+  - Fixed `openSettingsModal()` in [`static/app.js`](static/app.js) by extracting `populateSettingsFormFromConfig(cfg)` to populate all inputs (including `cfg_filename_template_a/b`, `cfg_tit2_template_a/b`, baud rates, and audio selections) synchronously on open, while running background COM port / audio device refreshes with `preserveSelection = true` so async responses no longer overwrite user edits or submit empty `<select>` values.
+  - Added shared `postConfigUpdate(cfg)` in [`static/app.js`](static/app.js) (used by `saveConfiguration`, `toggleMasterRecord`, `toggleCardScannerEnabled`, `toggleCardAudioEnabled`, `updateLoopbackControls`, `updateEngineRules`, `applyAutoDetectedPort`, and `applyLANScanner`) that checks HTTP status, immediately updates `currentAppState.config` from the server response, shields `currentAppState.config` during in-flight saves (`pendingConfigSaves` / `ignoreWsConfigUntilMs`) from stale WebSocket frames, guards `parseInt` baud/sample-rate values against `NaN`, disables the Save button during submission, and displays real HTTP errors in `#settingsSaveError` ([`static/index.html`](static/index.html), [`static/style.css`](static/style.css)) instead of closing silently.
+  - Serialized `save_config_if_configured` inside `state.sync_manager.lock().await` in `handle_update_config`, switched `enrich_config_device_names` to cached device lists (`list_audio_input_devices_cached(false)` / `list_audio_output_devices_cached(false)`), made `config.json` writes atomic (`json.tmp` rename), logged saved template values, and added `test_post_config_updates_templates_on_disk_and_live_dispatch` in [`crates/sc-server/src/lib.rs`](crates/sc-server/src/lib.rs).
+  - Broadcast `state_tx` in `SyncManager::set_recording_enabled` in [`crates/sc-engine/src/lib.rs`](crates/sc-engine/src/lib.rs).
+- **Intentional Behaviour Deviations from Python:** Improved UI/server synchronization, cached audio enumeration on save, and atomic `config.json` persistence without changing wire schema.
+- **Live Capture Impact:** Pending VM 123 deploy.
+- **Verification Performed:**
+  - Static check: zero emojis (`ord >= 0x2600`) across `static/index.html`, `static/app.js`, and `static/style.css`; `node --check static/app.js` passed.
+  - Windows gate: `cargo fmt --all -- --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace --no-fail-fast` (55 passed, 0 failed across all crates).
+- **Gotchas / Warnings for Next Model:**
+  - VM 123 `/opt/scanner-controller/config.json` currently has `scanner_a.tit2_template = "%C (%TG)"` (likely saved during the pre-fix race); leave `config.json` untouched on deploy and let the user update it in Settings.
+- **Next Tasks / Unfinished Work:** Deploy to VM 123 (`192.168.10.149`) via `--user` systemd restart and verify live health.
