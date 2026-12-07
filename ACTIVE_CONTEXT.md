@@ -520,10 +520,11 @@ This living document is the **shared memory** between AI models, human developer
   - Serialized `save_config_if_configured` inside `state.sync_manager.lock().await` in `handle_update_config`, switched `enrich_config_device_names` to cached device lists (`list_audio_input_devices_cached(false)` / `list_audio_output_devices_cached(false)`), made `config.json` writes atomic (`json.tmp` rename), logged saved template values, and added `test_post_config_updates_templates_on_disk_and_live_dispatch` in [`crates/sc-server/src/lib.rs`](crates/sc-server/src/lib.rs).
   - Broadcast `state_tx` in `SyncManager::set_recording_enabled` in [`crates/sc-engine/src/lib.rs`](crates/sc-engine/src/lib.rs).
 - **Intentional Behaviour Deviations from Python:** Improved UI/server synchronization, cached audio enumeration on save, and atomic `config.json` persistence without changing wire schema.
-- **Live Capture Impact:** Pending VM 123 deploy.
+- **Live Capture Impact:** Clean user-service restart (`XDG_RUNTIME_DIR=/run/user/1000 systemctl --user restart scanscribe-scanner`) on VM 123; live `config.json` preserved (`scanner_a`: `%TT %D %F %U2 | %TG %G %C`, `scanner_b`: `%TT %D %F %U2 | %S %TG %G %C`).
 - **Verification Performed:**
   - Static check: zero emojis (`ord >= 0x2600`) across `static/index.html`, `static/app.js`, and `static/style.css`; `node --check static/app.js` passed.
   - Windows gate: `cargo fmt --all -- --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace --no-fail-fast` (55 passed, 0 failed across all crates).
+  - VM 123 deploy (`3ffebae`): stashed & cleanly popped local `BufferSize::Fixed(2048)` hotfix in `crates/sc-audio/src/stream.rs`, ran `cargo test --workspace --no-fail-fast` (55 passed, 0 failed) and `cargo build --release --bin scanner-controller` (`20.60s`), restarted user unit `scanscribe-scanner` (`active`), verified `GET /api/health` (`healthy`, `uptime_seconds: 3`, both `BCD436HP` and `BCD996P2` connected) and `/static/app.js` (`200 OK`, `Cache-Control: no-cache`, contains `populateSettingsFormFromConfig`, `postConfigUpdate`, `settingsSaveError`).
 - **Gotchas / Warnings for Next Model:**
-  - VM 123 `/opt/scanner-controller/config.json` currently has `scanner_a.tit2_template = "%C (%TG)"` (likely saved during the pre-fix race); leave `config.json` untouched on deploy and let the user update it in Settings.
-- **Next Tasks / Unfinished Work:** Deploy to VM 123 (`192.168.10.149`) via `--user` systemd restart and verify live health.
+  - VM 123 `/opt/scanner-controller/crates/sc-audio/src/stream.rs` still carries the local uncommitted `BufferSize::Fixed(2048)` hotfix for PulseAudio output.
+- **Next Tasks / Unfinished Work:** None.
