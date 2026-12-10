@@ -24,4 +24,16 @@ pub enum ConfigError {
         baud_rate: u32,
         allowed: Vec<u32>,
     },
+
+    #[error("Scanner ID must not be empty")]
+    EmptyScannerId,
+
+    #[error("Duplicate scanner ID: '{0}'")]
+    DuplicateScannerId(String),
+
+    #[error("Cannot remove primary scanner slot '{0}'; disable it instead")]
+    ProtectedScannerId(String),
+
+    #[error("Scanner ID '{0}' not found")]
+    ScannerNotFound(String),
 }

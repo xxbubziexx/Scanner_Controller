@@ -528,3 +528,19 @@ This living document is the **shared memory** between AI models, human developer
 - **Gotchas / Warnings for Next Model:**
   - VM 123 `/opt/scanner-controller/crates/sc-audio/src/stream.rs` still carries the local uncommitted `BufferSize::Fixed(2048)` hotfix for PulseAudio output.
 - **Next Tasks / Unfinished Work:** None.
+
+### 2026-12-10 17:17 | Claude / Antigravity (Windows Dev Workstation)
+- **Phase:** ScanScribe Radio-Sync — Multi-Radio Phase 1 (Branding & N-Radio Config Foundation)
+- **Work Performed:**
+  - Authored 4-phase Multi-Radio roadmap in [`Plan/radio_sync_multi_radio_plan.md`](Plan/radio_sync_multi_radio_plan.md) establishing **ScanScribe Radio-Sync** as the lightweight multi-radio capture, live LCD console, and recording suite for the ScanScribe ecosystem (with Mutual Exclusion Engine as a composable module) and ticked all Phase 1 checkboxes.
+  - Rebranded web dashboard title/header in [`static/index.html`](static/index.html), fallback HTML / startup banner / test assertion in [`crates/sc-server/src/lib.rs`](crates/sc-server/src/lib.rs), and CLI description in [`bins/scanner-controller/src/main.rs`](bins/scanner-controller/src/main.rs) to **ScanScribe Radio-Sync** while keeping all binary, systemd, and `config.json` paths compatible.
+  - Added N-radio configuration support in `sc-core`: `ConfigError::{EmptyScannerId, DuplicateScannerId, ProtectedScannerId, ScannerNotFound}` in [`crates/sc-core/src/error.rs`](crates/sc-core/src/error.rs), `AppConfig::extra_scanners` (`skip_serializing_if = "Vec::is_empty"`), `ScannerConfig::new_radio(...)`, and `AppConfig` methods (`all_scanners`, `all_scanners_mut`, `scanner_count`, `enabled_scanners`, `scanner_by_id`, `scanner_by_id_mut`, `next_scanner_id`, `next_scanner_name`, `add_scanner`, `remove_scanner`) plus case-insensitive unique ID validation in [`crates/sc-core/src/config.rs`](crates/sc-core/src/config.rs).
+  - Added `test_multi_radio_config_add_remove_lookup_and_validation` in [`crates/sc-core/src/lib.rs`](crates/sc-core/src/lib.rs) verifying 4-radio round-trips, auto-generated IDs, duplicate/empty ID/invalid-baud rejection, protected slot guards, and legacy JSON byte compatibility.
+- **Intentional Behaviour Deviations from Python:** Official ScanScribe Radio-Sync rebranding and backwards-compatible N-radio `extra_scanners` configuration extension in Rust.
+- **Live Capture Impact:** Pending VM 123 deploy.
+- **Verification Performed:**
+  - Static check: zero emojis (`ord >= 0x2600`) across `static/index.html`, `static/app.js`, and `static/style.css`.
+  - Windows gate: `cargo fmt --all -- --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace --no-fail-fast` (56 passed, 0 failed across all crates).
+- **Gotchas / Warnings for Next Model:**
+  - Phase 2 (`sc-engine` dynamic N-radio polling & N-way `ExclusionStateMachine`) is the next planned milestone in [`Plan/radio_sync_multi_radio_plan.md`](Plan/radio_sync_multi_radio_plan.md).
+- **Next Tasks / Unfinished Work:** Deploy Phase 1 to VM 123 (`192.168.10.149`) and begin Phase 2 (`sc-engine` N-radio engine) when ready.

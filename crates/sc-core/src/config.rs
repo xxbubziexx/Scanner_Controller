@@ -1,6 +1,7 @@
 //! Application and hardware configuration structs and serialization logic.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::Path;
 
 use crate::enums::{
@@ -75,6 +76,30 @@ const fn default_poll_interval_ms() -> u64 {
 }
 
 impl ScannerConfig {
+    /// Creates a new radio configuration slot with `ScanScribe` Radio-Sync defaults.
+    #[must_use]
+    pub fn new_radio(id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            model: default_scanner_model(),
+            connection_mode: ConnectionMode::Serial,
+            port: "NONE".to_string(),
+            baud_rate: default_baud_rate(),
+            ip_host: default_ip_host(),
+            ip_port: default_ip_port(),
+            enabled: true,
+            poll_interval_ms: default_poll_interval_ms(),
+            lockout_method: LockoutMethod::Keypress,
+            audio_device_index: None,
+            audio_device_name: None,
+            audio_channel: AudioChannelMode::Mono,
+            audio_enabled: true,
+            filename_template: Some("%TT %D %C".to_string()),
+            tit2_template: Some("%G - %C".to_string()),
+        }
+    }
+
     /// Validates scanner configuration parameters (e.g. allowed baud rate for model).
     ///
     /// # Errors
@@ -260,11 +285,13 @@ impl Default for AudioLoopbackConfig {
     }
 }
 
-/// Top-level application configuration containing dual scanners, sync, feeder, and loopback.
+/// Top-level application configuration containing scanner slots, sync rules, feeder, and loopback.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
     pub scanner_a: ScannerConfig,
     pub scanner_b: ScannerConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_scanners: Vec<ScannerConfig>,
     #[serde(default)]
     pub sync: SyncConfig,
     #[serde(default)]
@@ -314,6 +341,7 @@ impl Default for AppConfig {
                 filename_template: Some("%DT - %S - %C (%TG)".to_string()),
                 tit2_template: Some("%C (%TG)".to_string()),
             },
+            extra_scanners: Vec::new(),
             sync: SyncConfig::default(),
             feeder: ScanScribeFeederConfig::default(),
             audio_loopback: AudioLoopbackConfig::default(),
@@ -364,14 +392,166 @@ impl AppConfig {
         Ok(())
     }
 
-    /// Validates all sub-configurations.
+    /// Returns immutable references to all configured scanners (`scanner_a`, `scanner_b`, and `extra_scanners`).
+    #[must_use]
+    pub fn all_scanners(&self) -> Vec<&ScannerConfig> {
+        let mut list = Vec::with_capacity(2 + self.extra_scanners.len());
+        list.push(&self.scanner_a);
+        list.push(&self.scanner_b);
+        for sc in &self.extra_scanners {
+            list.push(sc);
+        }
+        list
+    }
+
+    /// Returns mutable references to all configured scanners (`scanner_a`, `scanner_b`, and `extra_scanners`).
+    #[must_use]
+    pub fn all_scanners_mut(&mut self) -> Vec<&mut ScannerConfig> {
+        let mut list = Vec::with_capacity(2 + self.extra_scanners.len());
+        list.push(&mut self.scanner_a);
+        list.push(&mut self.scanner_b);
+        for sc in &mut self.extra_scanners {
+            list.push(sc);
+        }
+        list
+    }
+
+    /// Returns the total number of configured scanner slots.
+    #[must_use]
+    pub fn scanner_count(&self) -> usize {
+        2 + self.extra_scanners.len()
+    }
+
+    /// Returns immutable references to all enabled scanners.
+    #[must_use]
+    pub fn enabled_scanners(&self) -> Vec<&ScannerConfig> {
+        self.all_scanners()
+            .into_iter()
+            .filter(|sc| sc.enabled)
+            .collect()
+    }
+
+    /// Looks up a configured scanner by `id` (case-insensitive on trimmed ID).
+    #[must_use]
+    pub fn scanner_by_id(&self, id: &str) -> Option<&ScannerConfig> {
+        let target = id.trim();
+        self.all_scanners()
+            .into_iter()
+            .find(|sc| sc.id.trim().eq_ignore_ascii_case(target))
+    }
+
+    /// Looks up a mutable configured scanner by `id` (case-insensitive on trimmed ID).
+    #[must_use]
+    pub fn scanner_by_id_mut(&mut self, id: &str) -> Option<&mut ScannerConfig> {
+        let target = id.trim();
+        self.all_scanners_mut()
+            .into_iter()
+            .find(|sc| sc.id.trim().eq_ignore_ascii_case(target))
+    }
+
+    fn next_scanner_slot(&self) -> (String, String) {
+        let existing_ids: HashSet<String> = self
+            .all_scanners()
+            .into_iter()
+            .map(|s| s.id.trim().to_ascii_lowercase())
+            .collect();
+
+        for idx in 2_usize.. {
+            let (id, name) = if let Ok(offset) = u8::try_from(idx) {
+                if offset < 26 {
+                    let ch_lower = (b'a' + offset) as char;
+                    let ch_upper = (b'A' + offset) as char;
+                    (format!("scanner_{ch_lower}"), format!("Scanner {ch_upper}"))
+                } else {
+                    let num = idx + 1;
+                    (format!("scanner_{num}"), format!("Scanner {num}"))
+                }
+            } else {
+                let num = idx + 1;
+                (format!("scanner_{num}"), format!("Scanner {num}"))
+            };
+
+            if !existing_ids.contains(&id) {
+                return (id, name);
+            }
+        }
+        unreachable!("infinite integer range always yields an unused scanner slot")
+    }
+
+    /// Returns the next available scanner ID (e.g. `"scanner_c"`, `"scanner_d"`).
+    #[must_use]
+    pub fn next_scanner_id(&self) -> String {
+        self.next_scanner_slot().0
+    }
+
+    /// Returns the next available human-readable scanner display name (e.g. `"Scanner C"`).
+    #[must_use]
+    pub fn next_scanner_name(&self) -> String {
+        self.next_scanner_slot().1
+    }
+
+    /// Appends a new scanner slot to `extra_scanners` after validating its ID and settings.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError`] if any scanner or feeder configuration is invalid.
+    /// Returns [`ConfigError::EmptyScannerId`] if `scanner.id` is blank,
+    /// [`ConfigError::DuplicateScannerId`] if the ID already exists,
+    /// or [`ConfigError::InvalidBaudRate`] if the baud rate is invalid for its model.
+    pub fn add_scanner(&mut self, mut scanner: ScannerConfig) -> Result<(), ConfigError> {
+        let trimmed = scanner.id.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(ConfigError::EmptyScannerId);
+        }
+        if self.scanner_by_id(&trimmed).is_some() {
+            return Err(ConfigError::DuplicateScannerId(trimmed));
+        }
+        scanner.id = trimmed;
+        scanner.validate()?;
+        self.extra_scanners.push(scanner);
+        Ok(())
+    }
+
+    /// Removes an extra scanner slot by ID. Primary slots (`scanner_a` / `scanner_b`) cannot be removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::ProtectedScannerId`] for primary slots `scanner_a`/`scanner_b`,
+    /// or [`ConfigError::ScannerNotFound`] if no extra scanner matches `id`.
+    pub fn remove_scanner(&mut self, id: &str) -> Result<ScannerConfig, ConfigError> {
+        let trimmed = id.trim();
+        if self.scanner_a.id.trim().eq_ignore_ascii_case(trimmed)
+            || self.scanner_b.id.trim().eq_ignore_ascii_case(trimmed)
+        {
+            return Err(ConfigError::ProtectedScannerId(trimmed.to_string()));
+        }
+        let Some(pos) = self
+            .extra_scanners
+            .iter()
+            .position(|sc| sc.id.trim().eq_ignore_ascii_case(trimmed))
+        else {
+            return Err(ConfigError::ScannerNotFound(trimmed.to_string()));
+        };
+        Ok(self.extra_scanners.remove(pos))
+    }
+
+    /// Validates all sub-configurations across every configured scanner slot and feeder.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] if any scanner ID is empty/duplicate, baud rate is invalid,
+    /// or feeder configuration is invalid.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        self.scanner_a.validate()?;
-        self.scanner_b.validate()?;
+        let mut seen_ids = HashSet::new();
+        for sc in self.all_scanners() {
+            let trimmed = sc.id.trim();
+            if trimmed.is_empty() {
+                return Err(ConfigError::EmptyScannerId);
+            }
+            if !seen_ids.insert(trimmed.to_ascii_lowercase()) {
+                return Err(ConfigError::DuplicateScannerId(trimmed.to_string()));
+            }
+            sc.validate()?;
+        }
         self.feeder.validate()?;
         Ok(())
     }

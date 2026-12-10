@@ -134,4 +134,98 @@ mod tests {
         assert_eq!(normalize_frequency(Some(0.0)), None);
         assert_eq!(normalize_frequency(None), None);
     }
+
+    #[test]
+    fn test_multi_radio_config_add_remove_lookup_and_validation() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.scanner_count(), 2);
+        assert_eq!(cfg.all_scanners().len(), 2);
+        assert_eq!(cfg.enabled_scanners().len(), 2);
+        assert_eq!(cfg.next_scanner_id(), "scanner_c");
+        assert_eq!(cfg.next_scanner_name(), "Scanner C");
+
+        // Legacy JSON omits empty extra_scanners
+        let default_json = cfg.to_json_string().expect("serialize default");
+        assert!(!default_json.contains("extra_scanners"));
+
+        // Add 3rd radio (SDS200) and 4th radio (BCD536HP)
+        let mut radio_c = ScannerConfig::new_radio(cfg.next_scanner_id(), cfg.next_scanner_name());
+        radio_c.model = ScannerModel::SDS200;
+        radio_c.connection_mode = ConnectionMode::Ip;
+        radio_c.ip_host = "192.168.10.50".to_string();
+        cfg.add_scanner(radio_c).expect("add scanner_c");
+
+        assert_eq!(cfg.scanner_count(), 3);
+        assert_eq!(cfg.next_scanner_id(), "scanner_d");
+        assert_eq!(cfg.next_scanner_name(), "Scanner D");
+
+        let mut radio_d = ScannerConfig::new_radio(cfg.next_scanner_id(), cfg.next_scanner_name());
+        radio_d.model = ScannerModel::BCD536HP;
+        radio_d.enabled = false;
+        cfg.add_scanner(radio_d).expect("add scanner_d");
+
+        assert_eq!(cfg.scanner_count(), 4);
+        assert_eq!(cfg.enabled_scanners().len(), 3);
+        assert_eq!(
+            cfg.scanner_by_id("scanner_c").map(|s| s.model),
+            Some(ScannerModel::SDS200)
+        );
+
+        // Mutate extra radio through scanner_by_id_mut and verify JSON round-trip
+        if let Some(sc) = cfg.scanner_by_id_mut("scanner_c") {
+            sc.port = "UDP".to_string();
+        }
+        let roundtrip =
+            AppConfig::from_json_str(&cfg.to_json_string().expect("serialize 4-radio config"))
+                .expect("roundtrip 4-radio config");
+        assert_eq!(roundtrip, cfg);
+        assert_eq!(roundtrip.scanner_count(), 4);
+
+        // Reject duplicate ID, empty ID, and invalid baud rate on extra slot
+        let dup = ScannerConfig::new_radio("SCANNER_C", "Dup");
+        assert!(matches!(
+            cfg.add_scanner(dup),
+            Err(ConfigError::DuplicateScannerId(_))
+        ));
+
+        let blank = ScannerConfig::new_radio("   ", "Blank");
+        assert!(matches!(
+            cfg.add_scanner(blank),
+            Err(ConfigError::EmptyScannerId)
+        ));
+
+        let mut bad_baud = ScannerConfig::new_radio("scanner_e", "Scanner E");
+        bad_baud.model = ScannerModel::BC125AT;
+        bad_baud.baud_rate = 9600;
+        assert!(matches!(
+            cfg.add_scanner(bad_baud),
+            Err(ConfigError::InvalidBaudRate { .. })
+        ));
+
+        // Reject duplicate inside extra_scanners on direct validate()
+        let mut bad_cfg = cfg.clone();
+        bad_cfg
+            .extra_scanners
+            .push(ScannerConfig::new_radio("scanner_a", "Collision"));
+        assert!(matches!(
+            bad_cfg.validate(),
+            Err(ConfigError::DuplicateScannerId(_))
+        ));
+
+        // Protected slot guard & removal
+        assert!(matches!(
+            cfg.remove_scanner("scanner_a"),
+            Err(ConfigError::ProtectedScannerId(_))
+        ));
+        let removed = cfg
+            .remove_scanner("scanner_c")
+            .expect("remove scanner_c cleanly");
+        assert_eq!(removed.id, "scanner_c");
+        assert_eq!(cfg.scanner_count(), 3);
+        assert_eq!(cfg.next_scanner_id(), "scanner_c");
+        assert!(matches!(
+            cfg.remove_scanner("scanner_z"),
+            Err(ConfigError::ScannerNotFound(_))
+        ));
+    }
 }

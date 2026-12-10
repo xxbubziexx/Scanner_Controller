@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 #[command(
     name = "scanner-controller",
     version,
-    about = "Mutual-exclusion & ProScan-compatible recording controller for dual Uniden scanners"
+    about = "ScanScribe Radio-Sync — lightweight multi-radio capture, LCD console, ProScan-compatible recorder, and mutual-exclusion engine for Uniden scanners"
 )]
 struct Cli {
     #[command(subcommand)]

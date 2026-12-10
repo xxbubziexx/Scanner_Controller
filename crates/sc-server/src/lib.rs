@@ -262,7 +262,7 @@ fn serve_asset_bytes(rel_path: &str) -> Response {
     }
 
     if rel_path == "index.html" {
-        Html("<h2>Scanner Controller Server Running</h2><p>Static index.html not found.</p>")
+        Html("<h2>ScanScribe Radio-Sync Server Running</h2><p>Static index.html not found.</p>")
             .into_response()
     } else {
         StatusCode::NOT_FOUND.into_response()
@@ -753,7 +753,7 @@ pub async fn run_hardware_server(
     notify_systemd_ready();
     tracing::info!(
         address = %addr,
-        "Uniden Scanner Controller Web Dashboard listening on http://{}",
+        "ScanScribe Radio-Sync Web Dashboard listening on http://{}",
         addr
     );
 
@@ -865,7 +865,7 @@ mod tests {
                 .to_vec(),
         )
         .unwrap();
-        assert!(root_html.contains("Uniden Dynamic Scanner Sync"));
+        assert!(root_html.contains("ScanScribe Radio-Sync"));
 
         // 2. GET /static/app.js and /static/style.css
         let js_resp = app
