@@ -556,9 +556,10 @@ This living document is the **shared memory** between AI models, human developer
   - Added [`test_three_scanner_n_way_mutual_exclusion_and_sync_disabled_mode`](crates/sc-engine/src/lib.rs) and [`test_extra_scanner_templates_fault_isolation_and_dynamic_update_config`](crates/sc-engine/src/lib.rs) verifying 3-radio collision abort, `enable_sync = false` simultaneous capture, fault isolation, custom extra-radio feeder templates, live 4-radio addition, and 2-radio wire-format cleanup.
   - Ticked all Phase 2 checkboxes in [`Plan/radio_sync_multi_radio_plan.md`](Plan/radio_sync_multi_radio_plan.md).
 - **Intentional Behaviour Deviations from Python:** Engine internals generalized from fixed `scanner_a`/`scanner_b` tuples to dynamic ID-keyed slots (`scanner_a`, `scanner_b`, `extra_scanners`), maintaining 2-radio API/fixture compatibility.
-- **Live Capture Impact:** Pending VM 123 deploy below.
+- **Live Capture Impact:** Clean user-service restart (`XDG_RUNTIME_DIR=/run/user/1000 systemctl --user restart scanscribe-scanner`) on VM 123; existing `config.json`, PulseAudio `BufferSize::Fixed(2048)` hotfix, and live call capture preserved cleanly.
 - **Verification Performed:**
   - Windows gate: `cargo fmt --all -- --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace --no-fail-fast` (58 passed, 0 failed across all crates).
+  - VM 123 deploy (`3661d30`): stashed & cleanly popped local `BufferSize::Fixed(2048)` hotfix in `crates/sc-audio/src/stream.rs`, ran `cargo test --workspace --no-fail-fast` (58 passed, 0 failed) and `cargo build --release --bin scanner-controller` (`21.01s`), restarted user unit `scanscribe-scanner` (`active`), verified `GET http://127.0.0.1:8000/api/health` (`healthy`, `uptime_seconds: 4383`, both `BCD436HP` and `BCD996P2` connected) and `GET http://127.0.0.1:8000/api/state` (`extra_scanners` omitted on 2-radio config).
 - **Gotchas / Warnings for Next Model:**
-  - Phase 3 (`sc-audio` N-producer SPSC `RtLoopbackShared` & multi-radio loopback mixer) is the next milestone; Phase 2 loopback output still mixes primary channels while Phase 2 recording/VOX/dispatch handles N streams cleanly.
-- **Next Tasks / Unfinished Work:** Push `rust`, deploy/verify live on VM 123, then begin Phase 3 (`sc-audio` N-channel loopback mixer).
+  - Phase 3 (`sc-audio` N-producer SPSC `RtLoopbackShared` & multi-radio loopback mixer) is the next milestone; Phase 2 loopback output still mixes primary channels while recording/VOX/dispatch handles N streams cleanly.
+- **Next Tasks / Unfinished Work:** Begin Phase 3 (`sc-audio` N-channel loopback mixer).
