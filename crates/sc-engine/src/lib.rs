@@ -118,11 +118,35 @@ pub struct ActiveExclusionHold {
 pub struct EngineStateSnapshot {
     pub scanner_a: ScannerStatus,
     pub scanner_b: ScannerStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_scanners: Vec<ScannerStatus>,
     pub config: AppConfig,
     pub active_exclusions: HashMap<String, ActiveExclusionHold>,
     pub event_log: Vec<ExclusionEvent>,
     pub audio_levels: HashMap<String, u8>,
     pub audio_level: u8,
+}
+
+impl EngineStateSnapshot {
+    /// Returns all scanner statuses in canonical order (`scanner_a`, `scanner_b`, `extra_scanners...`).
+    #[must_use]
+    pub fn all_statuses(&self) -> Vec<&ScannerStatus> {
+        let mut list = Vec::with_capacity(2 + self.extra_scanners.len());
+        list.push(&self.scanner_a);
+        list.push(&self.scanner_b);
+        for extra in &self.extra_scanners {
+            list.push(extra);
+        }
+        list
+    }
+
+    /// Looks up a scanner status by its ID across primary and extra scanners.
+    #[must_use]
+    pub fn status_by_id(&self, scanner_id: &str) -> Option<&ScannerStatus> {
+        self.all_statuses()
+            .into_iter()
+            .find(|s| s.scanner_id == scanner_id)
+    }
 }
 
 /// Pure function checking whether `status1` and `status2` collide under `mode`
@@ -178,28 +202,12 @@ pub struct SyncCycleActions {
 }
 
 /// Pure, deterministic mutual-exclusion state machine (`engine/sync_manager.py:253-399`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ExclusionStateMachine {
     pub active_exclusions: HashMap<String, ActiveExclusionHold>,
     pub event_log: Vec<ExclusionEvent>,
-    prev_receiving_a: bool,
-    prev_receiving_b: bool,
+    prev_receiving: HashMap<String, bool>,
     last_skip_time: HashMap<String, f64>,
-}
-
-impl Default for ExclusionStateMachine {
-    fn default() -> Self {
-        let mut last_skip_time = HashMap::new();
-        last_skip_time.insert("scanner_a".to_string(), 0.0);
-        last_skip_time.insert("scanner_b".to_string(), 0.0);
-        Self {
-            active_exclusions: HashMap::new(),
-            event_log: Vec::new(),
-            prev_receiving_a: false,
-            prev_receiving_b: false,
-            last_skip_time,
-        }
-    }
 }
 
 impl ExclusionStateMachine {
@@ -218,14 +226,153 @@ impl ExclusionStateMachine {
         }
     }
 
-    /// Evaluates one poll tick given the latest `status_a` and `status_b` (which may come from
-    /// independent scanner poll tasks) and returns all side-effect actions to execute.
-    #[allow(clippy::too_many_lines)]
+    fn exclude_victim(
+        &mut self,
+        actions: &mut SyncCycleActions,
+        currently_excluded: &mut HashSet<String>,
+        now: f64,
+        primary_id: &str,
+        victim: &ScannerStatus,
+        message: String,
+    ) {
+        let target_id = victim.scanner_id.clone();
+        currently_excluded.insert(target_id.clone());
+        actions.abort_sessions.push(target_id.clone());
+
+        let last_skip = self.last_skip_time.get(&target_id).copied().unwrap_or(0.0);
+        if now - last_skip >= 1.0 {
+            self.last_skip_time.insert(target_id.clone(), now);
+            actions.send_skips.push(target_id);
+            self.log_event(ExclusionEvent::with_timestamp(
+                now,
+                primary_id,
+                victim.scanner_id.clone(),
+                victim.tgid.clone(),
+                victim.frequency,
+                victim.channel_name.clone(),
+                message,
+            ));
+        }
+    }
+
+    /// Evaluates one poll tick for two scanners (`scanner_a` and `scanner_b`).
     pub fn step(
         &mut self,
         config: &AppConfig,
         status_a: &ScannerStatus,
         status_b: &ScannerStatus,
+        now: f64,
+    ) -> SyncCycleActions {
+        self.step_all(config, &[status_a.clone(), status_b.clone()], now)
+    }
+
+    fn resolve_sync_conflicts(
+        &mut self,
+        config: &AppConfig,
+        statuses: &[ScannerStatus],
+        now: f64,
+        actions: &mut SyncCycleActions,
+        currently_excluded: &mut HashSet<String>,
+    ) {
+        let p_mode = config.sync.priority_mode;
+        let p_mode_str = match p_mode {
+            PriorityMode::EqualPeers => "EQUAL_PEERS",
+            PriorityMode::PrimarySecondary => "PRIMARY_SECONDARY",
+            PriorityMode::DepartmentPriority => "DEPARTMENT_PRIORITY",
+        };
+
+        let mut ordered_indices: Vec<usize> = (0..statuses.len()).collect();
+        if p_mode == PriorityMode::PrimarySecondary {
+            ordered_indices.sort_by_key(|&i| {
+                let rank = usize::from(statuses[i].scanner_id != config.sync.primary_scanner_id);
+                (rank, i)
+            });
+        }
+
+        // Pass A: Simultaneous active receiving collisions across all N pairs
+        for pos_i in 0..ordered_indices.len() {
+            let holder = &statuses[ordered_indices[pos_i]];
+            if !holder.receiving || currently_excluded.contains(&holder.scanner_id) {
+                continue;
+            }
+            for &idx_j in &ordered_indices[(pos_i + 1)..] {
+                let victim = &statuses[idx_j];
+                if !victim.receiving || currently_excluded.contains(&victim.scanner_id) {
+                    continue;
+                }
+                if should_exclude(config.sync.exclusion_mode, holder, victim) {
+                    self.exclude_victim(
+                        actions,
+                        currently_excluded,
+                        now,
+                        &holder.scanner_id,
+                        victim,
+                        format!("Mutual exclusion conflict under {p_mode_str}"),
+                    );
+                }
+            }
+        }
+
+        // Pass B: Hang-time exclusion holds from non-receiving holders
+        let receiving_ids: HashSet<&str> = statuses
+            .iter()
+            .filter(|s| s.receiving)
+            .map(|s| s.scanner_id.as_str())
+            .collect();
+        let status_map: HashMap<&str, &ScannerStatus> = statuses
+            .iter()
+            .map(|s| (s.scanner_id.as_str(), s))
+            .collect();
+
+        for &idx in &ordered_indices {
+            let st = &statuses[idx];
+            if !st.receiving || currently_excluded.contains(&st.scanner_id) {
+                continue;
+            }
+            let Some(key) = exclusion_key(st) else {
+                continue;
+            };
+            let Some(hold) = self.active_exclusions.get(&key).cloned() else {
+                continue;
+            };
+            if hold.holder == st.scanner_id || receiving_ids.contains(hold.holder.as_str()) {
+                continue;
+            }
+
+            if p_mode == PriorityMode::PrimarySecondary
+                && st.scanner_id == config.sync.primary_scanner_id
+            {
+                if let Some(&holder_status) = status_map.get(hold.holder.as_str()) {
+                    self.exclude_victim(
+                        actions,
+                        currently_excluded,
+                        now,
+                        &st.scanner_id,
+                        holder_status,
+                        format!("{} (Primary) pre-empted {}", st.name, holder_status.name),
+                    );
+                } else {
+                    self.active_exclusions.remove(&key);
+                }
+            } else {
+                self.exclude_victim(
+                    actions,
+                    currently_excluded,
+                    now,
+                    &hold.holder,
+                    st,
+                    format!("Channel active in {} exclusion registry", hold.holder),
+                );
+            }
+        }
+    }
+
+    /// Evaluates one poll tick across an arbitrary slice of scanner statuses and returns all
+    /// side-effect actions to execute.
+    pub fn step_all(
+        &mut self,
+        config: &AppConfig,
+        statuses: &[ScannerStatus],
         now: f64,
     ) -> SyncCycleActions {
         let mut actions = SyncCycleActions::default();
@@ -242,189 +389,53 @@ impl ExclusionStateMachine {
         });
 
         // 2. Process Mutual Exclusion Logic if Sync Enabled
-        if config.sync.enable_sync {
-            let p_mode = config.sync.priority_mode;
-            let p_mode_str = match p_mode {
-                PriorityMode::EqualPeers => "EQUAL_PEERS",
-                PriorityMode::PrimarySecondary => "PRIMARY_SECONDARY",
-                PriorityMode::DepartmentPriority => "DEPARTMENT_PRIORITY",
-            };
+        if config.sync.enable_sync && !statuses.is_empty() {
+            self.resolve_sync_conflicts(
+                config,
+                statuses,
+                now,
+                &mut actions,
+                &mut currently_excluded,
+            );
+        }
 
-            if status_a.receiving && status_b.receiving {
-                // Case A: Both scanners landed on the same active call simultaneously
-                if should_exclude(config.sync.exclusion_mode, status_a, status_b) {
-                    let (primary_holder, target_id, victim_status) = if p_mode
-                        == PriorityMode::PrimarySecondary
-                        && config.sync.primary_scanner_id == "scanner_b"
-                    {
-                        ("scanner_b", "scanner_a", status_a)
-                    } else {
-                        ("scanner_a", "scanner_b", status_b)
-                    };
+        // 3-5. Audio recording transitions, loopback mutes, and exclusion holds for all scanners
+        for st in statuses {
+            let excluded = currently_excluded.contains(&st.scanner_id);
+            let prev_rec = self
+                .prev_receiving
+                .get(&st.scanner_id)
+                .copied()
+                .unwrap_or(false);
+            if st.receiving && !excluded {
+                actions.squelch_opens.push(st.scanner_id.clone());
+            } else if !st.receiving && prev_rec {
+                actions.squelch_closes.push(st.scanner_id.clone());
+            }
+            self.prev_receiving
+                .insert(st.scanner_id.clone(), st.receiving && !excluded);
 
-                    currently_excluded.insert(target_id.to_string());
-                    actions.abort_sessions.push(target_id.to_string());
+            actions
+                .loopback_mutes
+                .push((st.scanner_id.clone(), excluded || st.avoided));
 
-                    let last_skip = self.last_skip_time.get(target_id).copied().unwrap_or(0.0);
-                    if now - last_skip >= 1.0 {
-                        self.last_skip_time.insert(target_id.to_string(), now);
-                        actions.send_skips.push(target_id.to_string());
-                        self.log_event(ExclusionEvent::with_timestamp(
-                            now,
-                            primary_holder,
-                            target_id,
-                            victim_status.tgid.clone(),
-                            victim_status.frequency,
-                            victim_status.channel_name.clone(),
-                            format!("Mutual exclusion conflict under {p_mode_str}"),
-                        ));
-                    }
-                }
-            } else if status_b.receiving {
-                // Case B: Scanner B landed on a call held in active_exclusions by Scanner A
-                if let Some(key) = exclusion_key(status_b) {
-                    if self
+            if st.receiving && !excluded {
+                if let Some(key) = exclusion_key(st) {
+                    let created_at = self
                         .active_exclusions
                         .get(&key)
-                        .is_some_and(|h| h.holder == "scanner_a")
-                    {
-                        let target_id = "scanner_b";
-                        currently_excluded.insert(target_id.to_string());
-                        actions.abort_sessions.push(target_id.to_string());
-
-                        let last_skip = self.last_skip_time.get(target_id).copied().unwrap_or(0.0);
-                        if now - last_skip >= 1.0 {
-                            self.last_skip_time.insert(target_id.to_string(), now);
-                            actions.send_skips.push(target_id.to_string());
-                            self.log_event(ExclusionEvent::with_timestamp(
-                                now,
-                                "scanner_a",
-                                target_id,
-                                status_b.tgid.clone(),
-                                status_b.frequency,
-                                status_b.channel_name.clone(),
-                                "TGID active in Scanner A exclusion registry",
-                            ));
-                        }
-                    }
+                        .filter(|h| h.holder == st.scanner_id)
+                        .map_or(now, |h| h.created_at);
+                    self.active_exclusions.insert(
+                        key,
+                        ActiveExclusionHold {
+                            holder: st.scanner_id.clone(),
+                            release_at: now + config.sync.hang_time_seconds,
+                            channel: st.channel_name.clone(),
+                            created_at,
+                        },
+                    );
                 }
-            } else if status_a.receiving {
-                // Case C: Scanner A landed on a call held in active_exclusions by Scanner B
-                if let Some(key) = exclusion_key(status_a) {
-                    if self
-                        .active_exclusions
-                        .get(&key)
-                        .is_some_and(|h| h.holder == "scanner_b")
-                    {
-                        if p_mode == PriorityMode::PrimarySecondary
-                            && config.sync.primary_scanner_id == "scanner_a"
-                        {
-                            let target_id = "scanner_b";
-                            currently_excluded.insert(target_id.to_string());
-                            actions.abort_sessions.push(target_id.to_string());
-
-                            let last_skip =
-                                self.last_skip_time.get(target_id).copied().unwrap_or(0.0);
-                            if now - last_skip >= 1.0 {
-                                self.last_skip_time.insert(target_id.to_string(), now);
-                                actions.send_skips.push(target_id.to_string());
-                                self.log_event(ExclusionEvent::with_timestamp(
-                                    now,
-                                    "scanner_a",
-                                    target_id,
-                                    status_a.tgid.clone(),
-                                    status_a.frequency,
-                                    status_a.channel_name.clone(),
-                                    "Scanner A (Primary) pre-empted Scanner B",
-                                ));
-                            }
-                        } else {
-                            let target_id = "scanner_a";
-                            currently_excluded.insert(target_id.to_string());
-                            actions.abort_sessions.push(target_id.to_string());
-
-                            let last_skip =
-                                self.last_skip_time.get(target_id).copied().unwrap_or(0.0);
-                            if now - last_skip >= 1.0 {
-                                self.last_skip_time.insert(target_id.to_string(), now);
-                                actions.send_skips.push(target_id.to_string());
-                                self.log_event(ExclusionEvent::with_timestamp(
-                                    now,
-                                    "scanner_b",
-                                    target_id,
-                                    status_a.tgid.clone(),
-                                    status_a.frequency,
-                                    status_a.channel_name.clone(),
-                                    "TGID active in Scanner B exclusion registry",
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Audio recording state machine transitions (suppressed if excluded)
-        let a_excluded = currently_excluded.contains("scanner_a");
-        if status_a.receiving && !a_excluded {
-            actions.squelch_opens.push("scanner_a".to_string());
-        } else if !status_a.receiving && self.prev_receiving_a {
-            actions.squelch_closes.push("scanner_a".to_string());
-        }
-        self.prev_receiving_a = status_a.receiving && !a_excluded;
-
-        let b_excluded = currently_excluded.contains("scanner_b");
-        if status_b.receiving && !b_excluded {
-            actions.squelch_opens.push("scanner_b".to_string());
-        } else if !status_b.receiving && self.prev_receiving_b {
-            actions.squelch_closes.push("scanner_b".to_string());
-        }
-        self.prev_receiving_b = status_b.receiving && !b_excluded;
-
-        // 4. Loopback mutes
-        actions
-            .loopback_mutes
-            .push(("scanner_a".to_string(), a_excluded || status_a.avoided));
-        actions
-            .loopback_mutes
-            .push(("scanner_b".to_string(), b_excluded || status_b.avoided));
-
-        // 5. Update exclusion holds for active non-excluded receiving scanners
-        if status_a.receiving && !a_excluded {
-            if let Some(key) = exclusion_key(status_a) {
-                let created_at = self
-                    .active_exclusions
-                    .get(&key)
-                    .filter(|h| h.holder == "scanner_a")
-                    .map_or(now, |h| h.created_at);
-                self.active_exclusions.insert(
-                    key,
-                    ActiveExclusionHold {
-                        holder: "scanner_a".to_string(),
-                        release_at: now + config.sync.hang_time_seconds,
-                        channel: status_a.channel_name.clone(),
-                        created_at,
-                    },
-                );
-            }
-        }
-
-        if status_b.receiving && !b_excluded {
-            if let Some(key) = exclusion_key(status_b) {
-                let created_at = self
-                    .active_exclusions
-                    .get(&key)
-                    .filter(|h| h.holder == "scanner_b")
-                    .map_or(now, |h| h.created_at);
-                self.active_exclusions.insert(
-                    key,
-                    ActiveExclusionHold {
-                        holder: "scanner_b".to_string(),
-                        release_at: now + config.sync.hang_time_seconds,
-                        channel: status_b.channel_name.clone(),
-                        created_at,
-                    },
-                );
             }
         }
 
@@ -461,11 +472,9 @@ pub fn build_dispatch_payload(
     let dispatch_pcm = resample_pcm_int16(&call.pcm_bytes, in_rate, target_rate)
         .unwrap_or_else(|_| call.pcm_bytes.clone());
 
-    let sc_cfg = if call.scanner_id == "scanner_a" {
-        &config.scanner_a
-    } else {
-        &config.scanner_b
-    };
+    let sc_cfg = config
+        .scanner_by_id(&call.scanner_id)
+        .unwrap_or(&config.scanner_b);
 
     CallTransmissionPayload {
         scanner_id: call.scanner_id.clone(),
@@ -507,6 +516,10 @@ fn mark_status_disabled(status: &mut ScannerStatus) {
     status.status_line = "DISABLED".to_string();
 }
 
+fn default_status_for(sc: &ScannerConfig) -> ScannerStatus {
+    ScannerStatus::new(&sc.id, &sc.name, sc.model.as_str())
+}
+
 fn apply_detected_model(
     cfg_arc: &Arc<Mutex<AppConfig>>,
     feeder_arc: &Arc<Mutex<ScanScribeFeeder>>,
@@ -514,14 +527,14 @@ fn apply_detected_model(
     detected: ScannerModel,
 ) {
     let updated_map = if let Ok(mut cfg) = cfg_arc.lock() {
-        if scanner_id == "scanner_a" {
-            cfg.scanner_a.model = detected;
-        } else {
-            cfg.scanner_b.model = detected;
+        if let Some(sc) = cfg.scanner_by_id_mut(scanner_id) {
+            sc.model = detected;
         }
-        let mut map = HashMap::new();
-        map.insert("scanner_a".to_string(), cfg.scanner_a.clone());
-        map.insert("scanner_b".to_string(), cfg.scanner_b.clone());
+        let map: HashMap<String, ScannerConfig> = cfg
+            .all_scanners()
+            .into_iter()
+            .map(|sc| (sc.id.clone(), sc.clone()))
+            .collect();
         Some(map)
     } else {
         None
@@ -544,17 +557,26 @@ fn scanner_driver_settings_changed(old: &ScannerConfig, new: &ScannerConfig) -> 
         || driver_family_for_model(old.model) != driver_family_for_model(new.model)
 }
 
-/// Dual-scanner synchronization and recording engine (`engine/sync_manager.py:58-419`).
+struct ScannerSlot<T: Transport> {
+    driver: Arc<Mutex<Option<AnyScannerDriver<T>>>>,
+    status: Arc<Mutex<ScannerStatus>>,
+}
+
+struct SlotPollSpec<T: Transport> {
+    id: String,
+    enabled: bool,
+    driver: Arc<Mutex<Option<AnyScannerDriver<T>>>>,
+    status: Arc<Mutex<ScannerStatus>>,
+}
+
+/// Multi-radio synchronization and recording engine (`engine/sync_manager.py:58-419`).
 ///
 /// Supports both generic transports (such as [`sc_drivers::ReplayTransport`] for deterministic
-/// two-scanner simulations and fault-injection tests) and hardware serial/LAN transports.
+/// multi-scanner simulations and fault-injection tests) and hardware serial/LAN transports.
 pub struct SyncManager<T: Transport = HardwareTransport> {
     config: Arc<Mutex<AppConfig>>,
-    pub scanner_a: Arc<Mutex<Option<AnyScannerDriver<T>>>>,
-    pub scanner_b: Arc<Mutex<Option<AnyScannerDriver<T>>>>,
+    slots: Arc<Mutex<HashMap<String, ScannerSlot<T>>>>,
     driver_builder: Option<DriverFactory<T>>,
-    status_a: Arc<Mutex<ScannerStatus>>,
-    status_b: Arc<Mutex<ScannerStatus>>,
     state_machine: Arc<Mutex<ExclusionStateMachine>>,
     pub feeder: Arc<Mutex<ScanScribeFeeder>>,
     pub audio_recorder: Arc<Mutex<ScannerAudioRecorder>>,
@@ -567,56 +589,67 @@ pub struct SyncManager<T: Transport = HardwareTransport> {
 }
 
 impl SyncManager<HardwareTransport> {
-    /// Creates a new hardware-backed `SyncManager` from `config`.
+    /// Creates a new hardware-backed `SyncManager` from `config` for all configured radios.
     #[must_use]
     pub fn new_hardware(config: AppConfig) -> Self {
-        let drv_a = create_hardware_driver(config.scanner_a.clone());
-        let drv_b = create_hardware_driver(config.scanner_b.clone());
-        let mut mgr = Self::with_drivers(config, Some(drv_a), Some(drv_b));
+        let mut drivers = HashMap::new();
+        for sc in config.all_scanners() {
+            drivers.insert(sc.id.clone(), create_hardware_driver(sc.clone()));
+        }
+        let mut mgr = Self::with_driver_map(config, drivers);
         mgr.driver_builder = Some(Arc::new(create_hardware_driver));
         mgr
     }
 }
 
 impl<T: Transport + 'static> SyncManager<T> {
-    /// Creates a new `SyncManager` with explicit driver instances (e.g., `ReplayTransport` in tests).
+    /// Creates a new `SyncManager` with explicit `scanner_a` and `scanner_b` driver instances.
     #[must_use]
     pub fn with_drivers(
         config: AppConfig,
         driver_a: Option<AnyScannerDriver<T>>,
         driver_b: Option<AnyScannerDriver<T>>,
     ) -> Self {
-        let mut initial_status_a = driver_a.as_ref().map_or_else(
-            || {
-                ScannerStatus::new(
-                    "scanner_a",
-                    &config.scanner_a.name,
-                    config.scanner_a.model.as_str(),
-                )
-            },
-            |d| d.status().clone(),
-        );
-        if !config.scanner_a.enabled {
-            mark_status_disabled(&mut initial_status_a);
+        let mut drivers = HashMap::new();
+        if let Some(drv_a) = driver_a {
+            drivers.insert("scanner_a".to_string(), drv_a);
         }
-
-        let mut initial_status_b = driver_b.as_ref().map_or_else(
-            || {
-                ScannerStatus::new(
-                    "scanner_b",
-                    &config.scanner_b.name,
-                    config.scanner_b.model.as_str(),
-                )
-            },
-            |d| d.status().clone(),
-        );
-        if !config.scanner_b.enabled {
-            mark_status_disabled(&mut initial_status_b);
+        if let Some(drv_b) = driver_b {
+            drivers.insert("scanner_b".to_string(), drv_b);
         }
+        Self::with_driver_map(config, drivers)
+    }
 
+    /// Creates a new `SyncManager` with explicit drivers keyed by scanner ID (`scanner_a`,
+    /// `scanner_b`, or extra scanner IDs).
+    #[must_use]
+    pub fn with_driver_map(
+        config: AppConfig,
+        mut drivers: HashMap<String, AnyScannerDriver<T>>,
+    ) -> Self {
+        let mut slots_map = HashMap::new();
+        let mut ordered_statuses = Vec::new();
         let mut sc_configs = HashMap::new();
-        sc_configs.insert("scanner_a".to_string(), config.scanner_a.clone());
-        sc_configs.insert("scanner_b".to_string(), config.scanner_b.clone());
+
+        for sc in config.all_scanners() {
+            let drv = drivers.remove(&sc.id);
+            let mut initial_status = drv
+                .as_ref()
+                .map_or_else(|| default_status_for(sc), |d| d.status().clone());
+            if !sc.enabled {
+                mark_status_disabled(&mut initial_status);
+            }
+            ordered_statuses.push(initial_status.clone());
+            sc_configs.insert(sc.id.clone(), sc.clone());
+            slots_map.insert(
+                sc.id.clone(),
+                ScannerSlot {
+                    driver: Arc::new(Mutex::new(drv)),
+                    status: Arc::new(Mutex::new(initial_status)),
+                },
+            );
+        }
+
         let feeder = Arc::new(Mutex::new(ScanScribeFeeder::new(
             config.feeder.clone(),
             sc_configs,
@@ -657,9 +690,24 @@ impl<T: Transport + 'static> SyncManager<T> {
         );
         Self::apply_audio_stream_config(&mut recorder, &config);
 
+        let scanner_a = ordered_statuses
+            .first()
+            .cloned()
+            .unwrap_or_else(|| default_status_for(&config.scanner_a));
+        let scanner_b = ordered_statuses
+            .get(1)
+            .cloned()
+            .unwrap_or_else(|| default_status_for(&config.scanner_b));
+        let extra_scanners = if ordered_statuses.len() > 2 {
+            ordered_statuses[2..].to_vec()
+        } else {
+            Vec::new()
+        };
+
         let initial_snapshot = EngineStateSnapshot {
-            scanner_a: initial_status_a.clone(),
-            scanner_b: initial_status_b.clone(),
+            scanner_a,
+            scanner_b,
+            extra_scanners,
             config,
             active_exclusions: HashMap::new(),
             event_log: Vec::new(),
@@ -670,11 +718,8 @@ impl<T: Transport + 'static> SyncManager<T> {
 
         Self {
             config: cfg_arc,
-            scanner_a: Arc::new(Mutex::new(driver_a)),
-            scanner_b: Arc::new(Mutex::new(driver_b)),
+            slots: Arc::new(Mutex::new(slots_map)),
             driver_builder: None,
-            status_a: Arc::new(Mutex::new(initial_status_a)),
-            status_b: Arc::new(Mutex::new(initial_status_b)),
             state_machine: Arc::new(Mutex::new(ExclusionStateMachine::new())),
             feeder,
             audio_recorder: Arc::new(Mutex::new(recorder)),
@@ -688,25 +733,31 @@ impl<T: Transport + 'static> SyncManager<T> {
     }
 
     fn apply_audio_stream_config(recorder: &mut ScannerAudioRecorder, config: &AppConfig) {
-        let enabled_a = config.scanner_a.enabled && config.scanner_a.audio_enabled;
-        recorder.configure_scanner(
-            "scanner_a",
-            config.scanner_a.audio_device_index,
-            config.scanner_a.audio_device_name.clone(),
-            config.scanner_a.audio_channel,
-            enabled_a,
-        );
-        recorder.mute_scanner("scanner_a", !enabled_a);
+        let all = config.all_scanners();
+        let active_ids: HashSet<&str> = all.iter().map(|s| s.id.as_str()).collect();
+        let stale_ids: Vec<String> = recorder
+            .streams
+            .keys()
+            .filter(|id| !active_ids.contains(id.as_str()))
+            .cloned()
+            .collect();
+        for stale_id in stale_ids {
+            if let Some(mut stream) = recorder.streams.remove(&stale_id) {
+                stream.stop();
+            }
+        }
 
-        let enabled_b = config.scanner_b.enabled && config.scanner_b.audio_enabled;
-        recorder.configure_scanner(
-            "scanner_b",
-            config.scanner_b.audio_device_index,
-            config.scanner_b.audio_device_name.clone(),
-            config.scanner_b.audio_channel,
-            enabled_b,
-        );
-        recorder.mute_scanner("scanner_b", !enabled_b);
+        for sc in all {
+            let enabled = sc.enabled && sc.audio_enabled;
+            recorder.configure_scanner(
+                &sc.id,
+                sc.audio_device_index,
+                sc.audio_device_name.clone(),
+                sc.audio_channel,
+                enabled,
+            );
+            recorder.mute_scanner(&sc.id, !enabled);
+        }
 
         #[allow(clippy::cast_possible_truncation, clippy::unnecessary_cast)]
         recorder.configure_loopback(
@@ -719,6 +770,101 @@ impl<T: Transport + 'static> SyncManager<T> {
         recorder.set_recording_enabled(config.feeder.enable_feeder);
     }
 
+    fn collect_ordered_statuses(
+        cfg: &AppConfig,
+        slots_arc: &Arc<Mutex<HashMap<String, ScannerSlot<T>>>>,
+    ) -> Vec<ScannerStatus> {
+        let status_handles: Vec<(ScannerConfig, Option<Arc<Mutex<ScannerStatus>>>)> = {
+            let slots_guard = slots_arc.lock().ok();
+            cfg.all_scanners()
+                .into_iter()
+                .map(|sc| {
+                    let st_arc = slots_guard
+                        .as_ref()
+                        .and_then(|map| map.get(&sc.id))
+                        .map(|slot| Arc::clone(&slot.status));
+                    (sc.clone(), st_arc)
+                })
+                .collect()
+        };
+
+        status_handles
+            .into_iter()
+            .map(|(sc, st_arc)| {
+                st_arc
+                    .and_then(|arc| arc.lock().ok().map(|s| s.clone()))
+                    .unwrap_or_else(|| default_status_for(&sc))
+            })
+            .collect()
+    }
+
+    fn collect_slot_specs(
+        cfg: &AppConfig,
+        slots_arc: &Arc<Mutex<HashMap<String, ScannerSlot<T>>>>,
+    ) -> Vec<SlotPollSpec<T>> {
+        let Ok(slots_guard) = slots_arc.lock() else {
+            return Vec::new();
+        };
+        cfg.all_scanners()
+            .into_iter()
+            .filter_map(|sc| {
+                slots_guard.get(&sc.id).map(|slot| SlotPollSpec {
+                    id: sc.id.clone(),
+                    enabled: sc.enabled,
+                    driver: Arc::clone(&slot.driver),
+                    status: Arc::clone(&slot.status),
+                })
+            })
+            .collect()
+    }
+
+    fn assemble_snapshot(
+        cfg: AppConfig,
+        ordered_statuses: &[ScannerStatus],
+        sm_arc: &Arc<Mutex<ExclusionStateMachine>>,
+        rec_arc: &Arc<Mutex<ScannerAudioRecorder>>,
+    ) -> EngineStateSnapshot {
+        let scanner_a = ordered_statuses
+            .first()
+            .cloned()
+            .unwrap_or_else(|| default_status_for(&cfg.scanner_a));
+        let scanner_b = ordered_statuses
+            .get(1)
+            .cloned()
+            .unwrap_or_else(|| default_status_for(&cfg.scanner_b));
+        let extra_scanners = if ordered_statuses.len() > 2 {
+            ordered_statuses[2..].to_vec()
+        } else {
+            Vec::new()
+        };
+
+        let (active_exclusions, event_log) = sm_arc
+            .lock()
+            .map(|sm| {
+                let tail_start = sm.event_log.len().saturating_sub(20);
+                (
+                    sm.active_exclusions.clone(),
+                    sm.event_log[tail_start..].to_vec(),
+                )
+            })
+            .unwrap_or_default();
+        let (audio_levels, audio_level) = rec_arc
+            .lock()
+            .map(|r| (r.get_levels(), r.live_level_pct()))
+            .unwrap_or_default();
+
+        EngineStateSnapshot {
+            scanner_a,
+            scanner_b,
+            extra_scanners,
+            config: cfg,
+            active_exclusions,
+            event_log,
+            audio_levels,
+            audio_level,
+        }
+    }
+
     /// Returns a `watch::Receiver` that receives every [`EngineStateSnapshot`] update.
     #[must_use]
     pub fn subscribe_state(&self) -> watch::Receiver<EngineStateSnapshot> {
@@ -729,40 +875,8 @@ impl<T: Transport + 'static> SyncManager<T> {
     #[must_use]
     pub fn get_full_state(&self) -> EngineStateSnapshot {
         let cfg = self.config.lock().map(|c| c.clone()).unwrap_or_default();
-        let sa = self.status_a.lock().map_or_else(
-            |_| ScannerStatus::new("scanner_a", "Scanner A", "BCD436HP"),
-            |s| s.clone(),
-        );
-        let sb = self.status_b.lock().map_or_else(
-            |_| ScannerStatus::new("scanner_b", "Scanner B", "BCD996P2"),
-            |s| s.clone(),
-        );
-        let (active_exclusions, event_log) = self
-            .state_machine
-            .lock()
-            .map(|sm| {
-                let tail_start = sm.event_log.len().saturating_sub(20);
-                (
-                    sm.active_exclusions.clone(),
-                    sm.event_log[tail_start..].to_vec(),
-                )
-            })
-            .unwrap_or_default();
-        let (audio_levels, audio_level) = self
-            .audio_recorder
-            .lock()
-            .map(|r| (r.get_levels(), r.live_level_pct()))
-            .unwrap_or_default();
-
-        EngineStateSnapshot {
-            scanner_a: sa,
-            scanner_b: sb,
-            config: cfg,
-            active_exclusions,
-            event_log,
-            audio_levels,
-            audio_level,
-        }
+        let ordered = Self::collect_ordered_statuses(&cfg, &self.slots);
+        Self::assemble_snapshot(cfg, &ordered, &self.state_machine, &self.audio_recorder)
     }
 
     /// Globally toggles call recording on or off (`engine/sync_manager.py:130-135`).
@@ -781,83 +895,135 @@ impl<T: Transport + 'static> SyncManager<T> {
     }
 
     /// Hot-reloads configuration, updating hardware drivers cleanly if ports/enable flags changed
-    /// and restarting audio streams only if audio devices, channels, loopback, or enable flags changed.
+    /// (including newly added or removed extra radios) and restarting audio streams only if audio
+    /// devices, channels, loopback, or enable flags changed.
     #[allow(clippy::needless_pass_by_value, clippy::too_many_lines)]
     pub fn update_config(&self, new_config: AppConfig) {
-        let (rebuild_primary, rebuild_secondary, audio_restart_needed) =
-            self.config.lock().map_or((true, true, true), |old| {
-                let da = scanner_driver_settings_changed(&old.scanner_a, &new_config.scanner_a);
-                let db = scanner_driver_settings_changed(&old.scanner_b, &new_config.scanner_b);
-                let audio = old.scanner_a.audio_device_index
-                    != new_config.scanner_a.audio_device_index
-                    || old.scanner_a.audio_device_name != new_config.scanner_a.audio_device_name
-                    || old.scanner_a.audio_channel != new_config.scanner_a.audio_channel
-                    || (old.scanner_a.enabled && old.scanner_a.audio_enabled)
-                        != (new_config.scanner_a.enabled && new_config.scanner_a.audio_enabled)
-                    || old.scanner_b.audio_device_index != new_config.scanner_b.audio_device_index
-                    || old.scanner_b.audio_device_name != new_config.scanner_b.audio_device_name
-                    || old.scanner_b.audio_channel != new_config.scanner_b.audio_channel
-                    || (old.scanner_b.enabled && old.scanner_b.audio_enabled)
-                        != (new_config.scanner_b.enabled && new_config.scanner_b.audio_enabled)
+        let new_scanners: Vec<ScannerConfig> =
+            new_config.all_scanners().into_iter().cloned().collect();
+        let new_ids: HashSet<String> = new_scanners.iter().map(|s| s.id.clone()).collect();
+
+        let (old_scanners_map, audio_restart_needed) = self.config.lock().map_or_else(
+            |_| (HashMap::new(), true),
+            |old| {
+                let old_map: HashMap<String, ScannerConfig> = old
+                    .all_scanners()
+                    .into_iter()
+                    .map(|s| (s.id.clone(), s.clone()))
+                    .collect();
+                let mut audio_changed = old_map.len() != new_scanners.len()
                     || old.audio_loopback.enabled != new_config.audio_loopback.enabled
                     || old.audio_loopback.output_device_index
                         != new_config.audio_loopback.output_device_index
                     || old.audio_loopback.output_device_name
                         != new_config.audio_loopback.output_device_name;
-                (da, db, audio)
-            });
+                if !audio_changed {
+                    for sc in &new_scanners {
+                        let Some(old_sc) = old_map.get(&sc.id) else {
+                            audio_changed = true;
+                            break;
+                        };
+                        if old_sc.audio_device_index != sc.audio_device_index
+                            || old_sc.audio_device_name != sc.audio_device_name
+                            || old_sc.audio_channel != sc.audio_channel
+                            || (old_sc.enabled && old_sc.audio_enabled)
+                                != (sc.enabled && sc.audio_enabled)
+                        {
+                            audio_changed = true;
+                            break;
+                        }
+                    }
+                }
+                (old_map, audio_changed)
+            },
+        );
 
         if let Ok(mut cfg) = self.config.lock() {
             *cfg = new_config.clone();
         }
 
-        if rebuild_primary {
-            if let Ok(mut guard_a) = self.scanner_a.lock() {
-                if let Some(old_drv) = guard_a.as_mut() {
-                    old_drv.disconnect();
+        // Remove and disconnect slots for radios removed from config
+        let removed_drivers: Vec<Arc<Mutex<Option<AnyScannerDriver<T>>>>> = self
+            .slots
+            .lock()
+            .map(|mut map| {
+                let removed_ids: Vec<String> = map
+                    .keys()
+                    .filter(|id| !new_ids.contains(id.as_str()))
+                    .cloned()
+                    .collect();
+                removed_ids
+                    .into_iter()
+                    .filter_map(|id| map.remove(&id).map(|slot| slot.driver))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for drv_arc in removed_drivers {
+            if let Ok(mut guard) = drv_arc.lock() {
+                if let Some(drv) = guard.as_mut() {
+                    drv.disconnect();
                 }
-                if let Some(ref build) = self.driver_builder {
-                    let fresh = build(new_config.scanner_a.clone());
-                    let st = fresh.status().clone();
-                    *guard_a = Some(fresh);
-                    if let Ok(mut sa) = self.status_a.lock() {
-                        *sa = st;
-                    }
-                }
-            }
-            if !new_config.scanner_a.enabled {
-                if let Ok(mut sa) = self.status_a.lock() {
-                    mark_status_disabled(&mut sa);
-                }
+                *guard = None;
             }
         }
 
-        if rebuild_secondary {
-            if let Ok(mut guard_b) = self.scanner_b.lock() {
-                if let Some(old_drv) = guard_b.as_mut() {
-                    old_drv.disconnect();
-                }
-                if let Some(ref build) = self.driver_builder {
-                    let fresh = build(new_config.scanner_b.clone());
-                    let st = fresh.status().clone();
-                    *guard_b = Some(fresh);
-                    if let Ok(mut sb) = self.status_b.lock() {
-                        *sb = st;
+        // Add new slots or rebuild existing slots whose transport/model/enable flags changed
+        for sc in &new_scanners {
+            let existing = self.slots.lock().ok().and_then(|map| {
+                map.get(&sc.id)
+                    .map(|slot| (Arc::clone(&slot.driver), Arc::clone(&slot.status)))
+            });
+
+            if let Some((drv_arc, st_arc)) = existing {
+                let rebuild = old_scanners_map
+                    .get(&sc.id)
+                    .is_none_or(|old_sc| scanner_driver_settings_changed(old_sc, sc));
+                if rebuild {
+                    if let Ok(mut guard) = drv_arc.lock() {
+                        if let Some(old_drv) = guard.as_mut() {
+                            old_drv.disconnect();
+                        }
+                        if let Some(ref build) = self.driver_builder {
+                            let fresh = build(sc.clone());
+                            let st = fresh.status().clone();
+                            *guard = Some(fresh);
+                            if let Ok(mut s_guard) = st_arc.lock() {
+                                *s_guard = st;
+                            }
+                        }
+                    }
+                    if !sc.enabled {
+                        if let Ok(mut s_guard) = st_arc.lock() {
+                            mark_status_disabled(&mut s_guard);
+                        }
                     }
                 }
-            }
-            if !new_config.scanner_b.enabled {
-                if let Ok(mut sb) = self.status_b.lock() {
-                    mark_status_disabled(&mut sb);
+            } else {
+                let fresh_drv = self.driver_builder.as_ref().map(|build| build(sc.clone()));
+                let mut initial_status = fresh_drv
+                    .as_ref()
+                    .map_or_else(|| default_status_for(sc), |d| d.status().clone());
+                if !sc.enabled {
+                    mark_status_disabled(&mut initial_status);
+                }
+                if let Ok(mut map) = self.slots.lock() {
+                    map.insert(
+                        sc.id.clone(),
+                        ScannerSlot {
+                            driver: Arc::new(Mutex::new(fresh_drv)),
+                            status: Arc::new(Mutex::new(initial_status)),
+                        },
+                    );
                 }
             }
         }
 
         if let Ok(mut fdr) = self.feeder.lock() {
             fdr.update_config(new_config.feeder.clone());
-            let mut map = HashMap::new();
-            map.insert("scanner_a".to_string(), new_config.scanner_a.clone());
-            map.insert("scanner_b".to_string(), new_config.scanner_b.clone());
+            let map: HashMap<String, ScannerConfig> = new_scanners
+                .iter()
+                .map(|sc| (sc.id.clone(), sc.clone()))
+                .collect();
             fdr.update_scanner_configs(map);
         }
         if let Ok(mut rec) = self.audio_recorder.lock() {
@@ -882,80 +1048,54 @@ impl<T: Transport + 'static> SyncManager<T> {
     /// Synchronously executes a single poll + mutual-exclusion evaluation cycle at `now`.
     ///
     /// **Intentional Deviation from Python (`ACTIVE_CONTEXT.md` §3.4):**
-    /// Polls `scanner_a` and `scanner_b` independently so an error or timeout on one scanner
-    /// never discards the status or stalls mutual-exclusion/recording for the healthy scanner.
+    /// Polls every configured scanner independently so an error or timeout on one radio
+    /// never discards the status or stalls mutual-exclusion/recording for healthy radios.
     #[must_use]
     pub fn poll_once_sync(&self, now: f64) -> EngineStateSnapshot {
-        let (enabled_a, enabled_b) = self
-            .config
-            .lock()
-            .map_or((true, true), |c| (c.scanner_a.enabled, c.scanner_b.enabled));
+        let cfg = self.config.lock().map(|c| c.clone()).unwrap_or_default();
+        let specs = Self::collect_slot_specs(&cfg, &self.slots);
 
-        // 1. Poll Scanner A independently if enabled
-        if !enabled_a {
-            if let Ok(mut sa) = self.status_a.lock() {
-                mark_status_disabled(&mut sa);
-            }
-        } else if let Ok(mut drv_a_guard) = self.scanner_a.lock() {
-            if let Some((st_a, detected_a)) = poll_slot_with_autodetect(&mut drv_a_guard) {
-                if let Ok(mut sa) = self.status_a.lock() {
-                    *sa = st_a;
+        for spec in specs {
+            if !spec.enabled {
+                if let Ok(mut st) = spec.status.lock() {
+                    mark_status_disabled(&mut st);
                 }
-                if let Some(detected) = detected_a {
-                    apply_detected_model(&self.config, &self.feeder, "scanner_a", detected);
-                }
-            }
-        }
-
-        // 2. Poll Scanner B independently if enabled
-        if !enabled_b {
-            if let Ok(mut sb) = self.status_b.lock() {
-                mark_status_disabled(&mut sb);
-            }
-        } else if let Ok(mut drv_b_guard) = self.scanner_b.lock() {
-            if let Some((st_b, detected_b)) = poll_slot_with_autodetect(&mut drv_b_guard) {
-                if let Ok(mut sb) = self.status_b.lock() {
-                    *sb = st_b;
-                }
-                if let Some(detected) = detected_b {
-                    apply_detected_model(&self.config, &self.feeder, "scanner_b", detected);
+            } else if let Ok(mut drv_guard) = spec.driver.lock() {
+                if let Some((status, detected_opt)) = poll_slot_with_autodetect(&mut drv_guard) {
+                    if let Ok(mut st) = spec.status.lock() {
+                        *st = status;
+                    }
+                    if let Some(detected) = detected_opt {
+                        apply_detected_model(&self.config, &self.feeder, &spec.id, detected);
+                    }
                 }
             }
         }
 
         let cfg = self.config.lock().map(|c| c.clone()).unwrap_or_default();
-        let sa = self.status_a.lock().map_or_else(
-            |_| ScannerStatus::new("scanner_a", "Scanner A", "BCD436HP"),
-            |s| s.clone(),
-        );
-        let sb = self.status_b.lock().map_or_else(
-            |_| ScannerStatus::new("scanner_b", "Scanner B", "BCD996P2"),
-            |s| s.clone(),
-        );
-
+        let ordered_statuses = Self::collect_ordered_statuses(&cfg, &self.slots);
         let actions = self
             .state_machine
             .lock()
-            .map(|mut sm| sm.step(&cfg, &sa, &sb, now))
+            .map(|mut sm| sm.step_all(&cfg, &ordered_statuses, now))
             .unwrap_or_default();
 
-        // 3. Apply recording aborts first (Duplicate-abort before any save/dispatch)
+        // Apply recording aborts first (Duplicate-abort before any save/dispatch)
         if let Ok(rec) = self.audio_recorder.lock() {
             for target_id in &actions.abort_sessions {
                 rec.abort_session(target_id);
             }
         }
 
-        // 4. Send hardware skips
+        // Send hardware skips
         for target_id in &actions.send_skips {
-            if target_id == "scanner_a" {
-                if let Ok(mut g) = self.scanner_a.lock() {
-                    if let Some(drv) = g.as_mut() {
-                        let _ = drv.send_skip();
-                    }
-                }
-            } else if target_id == "scanner_b" {
-                if let Ok(mut g) = self.scanner_b.lock() {
+            let drv_arc = self
+                .slots
+                .lock()
+                .ok()
+                .and_then(|map| map.get(target_id).map(|s| Arc::clone(&s.driver)));
+            if let Some(drv_arc) = drv_arc {
+                if let Ok(mut g) = drv_arc.lock() {
                     if let Some(drv) = g.as_mut() {
                         let _ = drv.send_skip();
                     }
@@ -963,15 +1103,21 @@ impl<T: Transport + 'static> SyncManager<T> {
             }
         }
 
-        // 5. Apply squelch open/close, hang-time expirations, and loopback mutes
+        // Apply squelch open/close, hang-time expirations, and loopback mutes
+        let status_map: HashMap<&str, &ScannerStatus> = ordered_statuses
+            .iter()
+            .map(|s| (s.scanner_id.as_str(), s))
+            .collect();
         if let Ok(rec) = self.audio_recorder.lock() {
             for id in &actions.squelch_opens {
-                let st = if id == "scanner_a" { &sa } else { &sb };
-                rec.on_squelch_open(id, st);
+                if let Some(&st) = status_map.get(id.as_str()) {
+                    rec.on_squelch_open(id, st);
+                }
             }
             for id in &actions.squelch_closes {
-                let st = if id == "scanner_a" { &sa } else { &sb };
-                rec.on_squelch_close(id, st);
+                if let Some(&st) = status_map.get(id.as_str()) {
+                    rec.on_squelch_close(id, st);
+                }
             }
             rec.check_hang_time_expirations();
             for (id, mute) in &actions.loopback_mutes {
@@ -979,7 +1125,12 @@ impl<T: Transport + 'static> SyncManager<T> {
             }
         }
 
-        let snapshot = self.get_full_state();
+        let snapshot = Self::assemble_snapshot(
+            cfg,
+            &ordered_statuses,
+            &self.state_machine,
+            &self.audio_recorder,
+        );
         let _ = self.state_tx.send(snapshot.clone());
         snapshot
     }
@@ -987,14 +1138,13 @@ impl<T: Transport + 'static> SyncManager<T> {
     /// Manually triggers a hardware skip on `scanner_id` (`POST /api/skip/{scanner_id}`).
     #[must_use]
     pub fn manual_skip(&self, scanner_id: &str) -> bool {
-        if scanner_id == "scanner_a" {
-            if let Ok(mut g) = self.scanner_a.lock() {
-                if let Some(drv) = g.as_mut() {
-                    return drv.send_skip();
-                }
-            }
-        } else if scanner_id == "scanner_b" {
-            if let Ok(mut g) = self.scanner_b.lock() {
+        let drv_arc = self
+            .slots
+            .lock()
+            .ok()
+            .and_then(|map| map.get(scanner_id).map(|s| Arc::clone(&s.driver)));
+        if let Some(drv_arc) = drv_arc {
+            if let Ok(mut g) = drv_arc.lock() {
                 if let Some(drv) = g.as_mut() {
                     return drv.send_skip();
                 }
@@ -1085,13 +1235,10 @@ impl<T: Transport + 'static> SyncManager<T> {
             });
         }
 
-        // 2. Spawn independent Scanner A poll task + Scanner B poll task + coordinator loop
+        // 2. Spawn independent N-radio coordinator loop (polls each radio on its own blocking thread)
         let token = self.cancel_token.clone();
         let cfg_arc = Arc::clone(&self.config);
-        let scanner_a = Arc::clone(&self.scanner_a);
-        let scanner_b = Arc::clone(&self.scanner_b);
-        let status_a = Arc::clone(&self.status_a);
-        let status_b = Arc::clone(&self.status_b);
+        let slots_arc = Arc::clone(&self.slots);
         let sm_arc = Arc::clone(&self.state_machine);
         let rec_arc = Arc::clone(&self.audio_recorder);
         let fdr_arc = Arc::clone(&self.feeder);
@@ -1102,74 +1249,51 @@ impl<T: Transport + 'static> SyncManager<T> {
                 let poll_ms = cfg_arc
                     .lock()
                     .map_or(150, |c| {
-                        c.scanner_a.poll_interval_ms.min(c.scanner_b.poll_interval_ms)
+                        c.all_scanners()
+                            .iter()
+                            .map(|s| s.poll_interval_ms)
+                            .min()
+                            .unwrap_or(150)
                     })
                     .max(20);
 
                 tokio::select! {
                     () = token.cancelled() => break,
                     () = tokio::time::sleep(Duration::from_millis(poll_ms)) => {
-                        let (enabled_a, enabled_b) = cfg_arc
-                            .lock()
-                            .map_or((true, true), |c| (c.scanner_a.enabled, c.scanner_b.enabled));
+                        let cfg = cfg_arc.lock().map(|c| c.clone()).unwrap_or_default();
+                        let specs = Self::collect_slot_specs(&cfg, &slots_arc);
 
-                        // Poll Scanner A and Scanner B on independent blocking threads
-                        let drv_a_c = Arc::clone(&scanner_a);
-                        let st_a_c = Arc::clone(&status_a);
-                        let cfg_a_c = Arc::clone(&cfg_arc);
-                        let fdr_a_c = Arc::clone(&fdr_arc);
-                        let task_a = tokio::task::spawn_blocking(move || {
-                            if !enabled_a {
-                                if let Ok(mut out) = st_a_c.lock() {
-                                    mark_status_disabled(&mut out);
-                                }
-                            } else if let Ok(mut g) = drv_a_c.lock() {
-                                if let Some((s, detected_opt)) = poll_slot_with_autodetect(&mut g) {
-                                    if let Ok(mut out) = st_a_c.lock() {
-                                        *out = s;
+                        let mut poll_tasks = JoinSet::new();
+                        for spec in specs {
+                            let cfg_c = Arc::clone(&cfg_arc);
+                            let fdr_c = Arc::clone(&fdr_arc);
+                            poll_tasks.spawn_blocking(move || {
+                                if !spec.enabled {
+                                    if let Ok(mut out) = spec.status.lock() {
+                                        mark_status_disabled(&mut out);
                                     }
-                                    if let Some(detected) = detected_opt {
-                                        apply_detected_model(&cfg_a_c, &fdr_a_c, "scanner_a", detected);
-                                    }
-                                }
-                            }
-                        });
-
-                        let drv_b_c = Arc::clone(&scanner_b);
-                        let st_b_c = Arc::clone(&status_b);
-                        let cfg_b_c = Arc::clone(&cfg_arc);
-                        let fdr_b_c = Arc::clone(&fdr_arc);
-                        let task_b = tokio::task::spawn_blocking(move || {
-                            if !enabled_b {
-                                if let Ok(mut out) = st_b_c.lock() {
-                                    mark_status_disabled(&mut out);
-                                }
-                            } else if let Ok(mut g) = drv_b_c.lock() {
-                                if let Some((s, detected_opt)) = poll_slot_with_autodetect(&mut g) {
-                                    if let Ok(mut out) = st_b_c.lock() {
-                                        *out = s;
-                                    }
-                                    if let Some(detected) = detected_opt {
-                                        apply_detected_model(&cfg_b_c, &fdr_b_c, "scanner_b", detected);
+                                } else if let Ok(mut g) = spec.driver.lock() {
+                                    if let Some((s, detected_opt)) = poll_slot_with_autodetect(&mut g) {
+                                        if let Ok(mut out) = spec.status.lock() {
+                                            *out = s;
+                                        }
+                                        if let Some(detected) = detected_opt {
+                                            apply_detected_model(&cfg_c, &fdr_c, &spec.id, detected);
+                                        }
                                     }
                                 }
-                            }
-                        });
-
-                        let _ = tokio::join!(task_a, task_b);
+                            });
+                        }
+                        while poll_tasks.join_next().await.is_some() {}
 
                         let now = now_unix_secs();
                         let cfg = cfg_arc.lock().map(|c| c.clone()).unwrap_or_default();
-                        let sa = status_a.lock().map_or_else(
-                            |_| ScannerStatus::new("scanner_a", "Scanner A", "BCD436HP"),
-                            |s| s.clone(),
-                        );
-                        let sb = status_b.lock().map_or_else(
-                            |_| ScannerStatus::new("scanner_b", "Scanner B", "BCD996P2"),
-                            |s| s.clone(),
-                        );
+                        let ordered_statuses = Self::collect_ordered_statuses(&cfg, &slots_arc);
 
-                        let actions = sm_arc.lock().map(|mut sm| sm.step(&cfg, &sa, &sb, now)).unwrap_or_default();
+                        let actions = sm_arc
+                            .lock()
+                            .map(|mut sm| sm.step_all(&cfg, &ordered_statuses, now))
+                            .unwrap_or_default();
 
                         if let Ok(rec) = rec_arc.lock() {
                             for target_id in &actions.abort_sessions {
@@ -1177,60 +1301,52 @@ impl<T: Transport + 'static> SyncManager<T> {
                             }
                         }
 
+                        let mut skip_tasks = JoinSet::new();
                         for target_id in &actions.send_skips {
-                            if target_id == "scanner_a" {
-                                let drv_a_skip = Arc::clone(&scanner_a);
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    if let Ok(mut g) = drv_a_skip.lock() {
+                            let drv_skip = slots_arc
+                                .lock()
+                                .ok()
+                                .and_then(|map| map.get(target_id).map(|s| Arc::clone(&s.driver)));
+                            if let Some(drv_skip) = drv_skip {
+                                skip_tasks.spawn_blocking(move || {
+                                    if let Ok(mut g) = drv_skip.lock() {
                                         if let Some(drv) = g.as_mut() {
                                             let _ = drv.send_skip();
                                         }
                                     }
-                                }).await;
-                            } else if target_id == "scanner_b" {
-                                let drv_b_skip = Arc::clone(&scanner_b);
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    if let Ok(mut g) = drv_b_skip.lock() {
-                                        if let Some(drv) = g.as_mut() {
-                                            let _ = drv.send_skip();
-                                        }
-                                    }
-                                }).await;
+                                });
                             }
                         }
+                        while skip_tasks.join_next().await.is_some() {}
 
-                        let (audio_levels, audio_level) = if let Ok(rec) = rec_arc.lock() {
+                        let status_map: HashMap<&str, &ScannerStatus> = ordered_statuses
+                            .iter()
+                            .map(|s| (s.scanner_id.as_str(), s))
+                            .collect();
+                        if let Ok(rec) = rec_arc.lock() {
                             for id in &actions.squelch_opens {
-                                let st = if id == "scanner_a" { &sa } else { &sb };
-                                rec.on_squelch_open(id, st);
+                                if let Some(&st) = status_map.get(id.as_str()) {
+                                    rec.on_squelch_open(id, st);
+                                }
                             }
                             for id in &actions.squelch_closes {
-                                let st = if id == "scanner_a" { &sa } else { &sb };
-                                rec.on_squelch_close(id, st);
+                                if let Some(&st) = status_map.get(id.as_str()) {
+                                    rec.on_squelch_close(id, st);
+                                }
                             }
                             rec.check_hang_time_expirations();
                             for (id, mute) in &actions.loopback_mutes {
                                 rec.mute_scanner(id, *mute);
                             }
-                            (rec.get_levels(), rec.live_level_pct())
-                        } else {
-                            (HashMap::new(), 0)
-                        };
+                        }
 
-                        let (active_exclusions, event_log) = sm_arc.lock().map(|sm| {
-                            let tail = sm.event_log.len().saturating_sub(20);
-                            (sm.active_exclusions.clone(), sm.event_log[tail..].to_vec())
-                        }).unwrap_or_default();
-
-                        let _ = state_tx.send(EngineStateSnapshot {
-                            scanner_a: sa,
-                            scanner_b: sb,
-                            config: cfg,
-                            active_exclusions,
-                            event_log,
-                            audio_levels,
-                            audio_level,
-                        });
+                        let snapshot = Self::assemble_snapshot(
+                            cfg,
+                            &ordered_statuses,
+                            &sm_arc,
+                            &rec_arc,
+                        );
+                        let _ = state_tx.send(snapshot);
                     }
                 }
             }
@@ -1244,14 +1360,16 @@ impl<T: Transport + 'static> SyncManager<T> {
         if let Ok(mut rec) = self.audio_recorder.lock() {
             rec.stop();
         }
-        if let Ok(mut g) = self.scanner_a.lock() {
-            if let Some(drv) = g.as_mut() {
-                drv.disconnect();
-            }
-        }
-        if let Ok(mut g) = self.scanner_b.lock() {
-            if let Some(drv) = g.as_mut() {
-                drv.disconnect();
+        let drivers: Vec<Arc<Mutex<Option<AnyScannerDriver<T>>>>> = self
+            .slots
+            .lock()
+            .map(|map| map.values().map(|slot| Arc::clone(&slot.driver)).collect())
+            .unwrap_or_default();
+        for drv_arc in drivers {
+            if let Ok(mut g) = drv_arc.lock() {
+                if let Some(drv) = g.as_mut() {
+                    drv.disconnect();
+                }
             }
         }
     }
@@ -1487,5 +1605,197 @@ mod tests {
         assert_eq!(pros_meta.tone, "N 293");
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_three_scanner_n_way_mutual_exclusion_and_sync_disabled_mode() {
+        let mut config = AppConfig::default();
+        config.scanner_a.model = ScannerModel::BCD996P2;
+        config.scanner_b.model = ScannerModel::BCD996P2;
+        let mut radio_c = sc_core::ScannerConfig::new_radio("scanner_c", "Scanner C");
+        radio_c.model = ScannerModel::BCD996P2;
+        config.extra_scanners.push(radio_c.clone());
+
+        config.sync.enable_sync = true;
+        config.sync.exclusion_mode = ExclusionMode::TgidAndFreq;
+        config.sync.priority_mode = PriorityMode::EqualPeers;
+        config.sync.hang_time_seconds = 2.0;
+
+        let resp_collision =
+            make_dma_active_transcript("30301", "Region P25", "EMS", "EMS Dispatch");
+        let resp_parallel = make_dma_active_transcript("30302", "Region P25", "Fire", "Fire Tac 1");
+
+        let transport_a =
+            ReplayTransport::from_responses(vec![resp_collision.clone(), resp_parallel.clone()]);
+        let transport_b = ReplayTransport::from_responses(vec![
+            resp_collision.clone(),
+            "KEY,SCAN,P,OK".to_string(),
+            resp_parallel.clone(),
+        ]);
+        let transport_c = ReplayTransport::from_responses(vec![
+            resp_collision,
+            "KEY,SCAN,P,OK".to_string(),
+            resp_parallel,
+            "KEY,SCAN,P,OK".to_string(),
+        ]);
+
+        let mut drivers = HashMap::new();
+        drivers.insert(
+            "scanner_a".to_string(),
+            create_driver_for_model(config.scanner_a.clone(), transport_a),
+        );
+        drivers.insert(
+            "scanner_b".to_string(),
+            create_driver_for_model(config.scanner_b.clone(), transport_b),
+        );
+        drivers.insert(
+            "scanner_c".to_string(),
+            create_driver_for_model(radio_c, transport_c),
+        );
+
+        let engine = SyncManager::with_driver_map(config.clone(), drivers);
+
+        // Pre-seed active recording on scanner_c to ensure N-way collision duplicate-aborts it
+        let dummy_c = ScannerStatus::new("scanner_c", "Scanner C", "BCD996P2");
+        engine
+            .audio_recorder
+            .lock()
+            .unwrap()
+            .on_squelch_open("scanner_c", &dummy_c);
+        assert!(engine.audio_recorder.lock().unwrap().streams["scanner_c"].has_active_session());
+
+        // Tick 1: All 3 radios land on TGID 30301 -> scanner_a keeps it, scanner_b and scanner_c skip & abort
+        let snap1 = engine.poll_once_sync(100.0);
+        assert_eq!(snap1.extra_scanners.len(), 1);
+        assert_eq!(snap1.extra_scanners[0].scanner_id, "scanner_c");
+        assert_eq!(snap1.active_exclusions["30301"].holder, "scanner_a");
+        assert_eq!(snap1.event_log.len(), 2);
+        let targets: HashSet<&str> = snap1
+            .event_log
+            .iter()
+            .map(|e| e.target_id.as_str())
+            .collect();
+        assert!(targets.contains("scanner_b"));
+        assert!(targets.contains("scanner_c"));
+
+        {
+            let rec = engine.audio_recorder.lock().unwrap();
+            assert!(rec.streams["scanner_a"].has_active_session());
+            assert!(!rec.streams["scanner_b"].has_active_session());
+            assert!(!rec.streams["scanner_c"].has_active_session());
+        }
+
+        // Tick 2: Disable mutual exclusion engine -> all 3 radios record simultaneous traffic
+        let mut cfg_no_sync = config;
+        cfg_no_sync.sync.enable_sync = false;
+        engine.update_config(cfg_no_sync);
+
+        let snap2 = engine.poll_once_sync(105.0);
+        assert_eq!(snap2.event_log.len(), 2);
+        {
+            let rec = engine.audio_recorder.lock().unwrap();
+            assert!(rec.streams["scanner_a"].has_active_session());
+            assert!(rec.streams["scanner_b"].has_active_session());
+            assert!(rec.streams["scanner_c"].has_active_session());
+        }
+        assert!(engine.manual_skip("scanner_c"));
+    }
+
+    #[test]
+    fn test_extra_scanner_templates_fault_isolation_and_dynamic_update_config() {
+        let mut config = AppConfig::default();
+        config.scanner_a.model = ScannerModel::BCD996P2;
+        config.scanner_b.model = ScannerModel::BCD996P2;
+
+        let mut radio_c = sc_core::ScannerConfig::new_radio("scanner_c", "Traffic Spotter");
+        radio_c.model = ScannerModel::BCD996P2;
+        radio_c.filename_template = Some("CUSTOM_C_%TG_%U2".to_string());
+        radio_c.tit2_template = Some("C_%S_%C".to_string());
+        config.extra_scanners.push(radio_c.clone());
+
+        // Scanner B fails to connect, while A (155.7975 MHz) and C (TGID 40404 / 851.25 MHz) remain healthy
+        let transport_a = ReplayTransport::from_responses(vec![make_dma_conv_transcript(
+            "01557975",
+            "State VHF",
+            "Troop A",
+            "Dispatch A",
+        )]);
+        let transport_b = ReplayTransport::new_disconnected(true);
+        let transport_c = ReplayTransport::from_responses(vec![make_dma_active_transcript(
+            "40404",
+            "State P25",
+            "Troop C",
+            "Dispatch C",
+        )]);
+
+        let mut drivers = HashMap::new();
+        drivers.insert(
+            "scanner_a".to_string(),
+            create_driver_for_model(config.scanner_a.clone(), transport_a),
+        );
+        drivers.insert(
+            "scanner_b".to_string(),
+            create_driver_for_model(config.scanner_b.clone(), transport_b),
+        );
+        drivers.insert(
+            "scanner_c".to_string(),
+            create_driver_for_model(radio_c, transport_c),
+        );
+
+        let engine = SyncManager::with_driver_map(config.clone(), drivers);
+        let snap = engine.poll_once_sync(200.0);
+        assert!(snap.scanner_a.receiving);
+        assert!(!snap.scanner_b.connected);
+        assert_eq!(snap.extra_scanners.len(), 1);
+        assert!(snap.extra_scanners[0].receiving);
+        assert!(engine.audio_recorder.lock().unwrap().streams["scanner_c"].has_active_session());
+
+        // Verify per-radio custom templates resolve for extra_scanners IDs
+        let mut st_c = ScannerStatus::new("scanner_c", "Traffic Spotter", "BCD996P2");
+        st_c.system_name = "State P25".to_string();
+        st_c.channel_name = "Dispatch C".to_string();
+        st_c.tgid = Some("40404".to_string());
+        let call_c = CompletedCall {
+            scanner_id: "scanner_c".to_string(),
+            status: st_c,
+            pcm_bytes: vec![0_u8; 3200],
+            duration_seconds: 0.1,
+            sample_rate: 16_000,
+        };
+        let payload = build_dispatch_payload(&config, &call_c, 200.0);
+        assert_eq!(
+            payload.filename_template.as_deref(),
+            Some("CUSTOM_C_%TG_%U2")
+        );
+        assert_eq!(payload.tit2_template.as_deref(), Some("C_%S_%C"));
+
+        // Dynamically add a 4th radio and verify slot + stream registration
+        let mut cfg_four = config.clone();
+        cfg_four
+            .extra_scanners
+            .push(sc_core::ScannerConfig::new_radio("scanner_d", "Backup 4"));
+        engine.update_config(cfg_four);
+        let snap_four = engine.get_full_state();
+        assert_eq!(snap_four.extra_scanners.len(), 2);
+        assert!(engine
+            .audio_recorder
+            .lock()
+            .unwrap()
+            .streams
+            .contains_key("scanner_d"));
+
+        // Dynamically remove both extra radios and verify stream cleanup + wire JSON omission
+        let mut cfg_two = config;
+        cfg_two.extra_scanners.clear();
+        engine.update_config(cfg_two);
+        let snap_two = engine.get_full_state();
+        assert_eq!(snap_two.extra_scanners, Vec::<ScannerStatus>::new());
+        {
+            let rec = engine.audio_recorder.lock().unwrap();
+            assert!(!rec.streams.contains_key("scanner_c"));
+            assert!(!rec.streams.contains_key("scanner_d"));
+        }
+        let encoded = serde_json::to_value(&snap_two).unwrap();
+        assert!(encoded.get("extra_scanners").is_none());
     }
 }

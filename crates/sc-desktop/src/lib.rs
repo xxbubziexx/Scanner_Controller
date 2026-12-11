@@ -52,20 +52,19 @@ impl RecordingIndicator {
 
 /// Computes the current [`RecordingIndicator`] from an [`EngineStateSnapshot`].
 #[must_use]
-pub const fn compute_recording_indicator(state: &EngineStateSnapshot) -> RecordingIndicator {
+pub fn compute_recording_indicator(state: &EngineStateSnapshot) -> RecordingIndicator {
     if !state.config.feeder.enable_feeder {
         return RecordingIndicator::Disabled;
     }
-    let rec_a = state.config.scanner_a.enabled
-        && state.config.scanner_a.audio_enabled
-        && state.scanner_a.receiving
-        && !state.scanner_a.avoided;
-    let rec_b = state.config.scanner_b.enabled
-        && state.config.scanner_b.audio_enabled
-        && state.scanner_b.receiving
-        && !state.scanner_b.avoided;
+    let any_active = state.config.all_scanners().into_iter().any(|sc| {
+        sc.enabled
+            && sc.audio_enabled
+            && state
+                .status_by_id(&sc.id)
+                .is_some_and(|st| st.receiving && !st.avoided)
+    });
 
-    if rec_a || rec_b {
+    if any_active {
         RecordingIndicator::Active
     } else {
         RecordingIndicator::Standby
@@ -285,6 +284,7 @@ mod tests {
         let mut snap = EngineStateSnapshot {
             scanner_a: st_a.clone(),
             scanner_b: st_b.clone(),
+            extra_scanners: Vec::new(),
             config: cfg.clone(),
             active_exclusions: HashMap::new(),
             event_log: Vec::new(),
@@ -312,6 +312,18 @@ mod tests {
         assert_eq!(
             compute_recording_indicator(&snap),
             RecordingIndicator::Standby
+        );
+
+        // An active 3rd extra radio also drives RecordingIndicator::Active
+        let extra_cfg = sc_core::ScannerConfig::new_radio("scanner_c", "Radio 3");
+        cfg.extra_scanners.push(extra_cfg);
+        snap.config = cfg.clone();
+        let mut st_c = ScannerStatus::new("scanner_c", "Radio 3", "BCD436HP");
+        st_c.receiving = true;
+        snap.extra_scanners.push(st_c);
+        assert_eq!(
+            compute_recording_indicator(&snap),
+            RecordingIndicator::Active
         );
 
         // If master feeder is disabled, indicator is Disabled

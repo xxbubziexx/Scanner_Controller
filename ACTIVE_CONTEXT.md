@@ -545,3 +545,20 @@ This living document is the **shared memory** between AI models, human developer
 - **Gotchas / Warnings for Next Model:**
   - Phase 2 (`sc-engine` dynamic N-radio polling & N-way `ExclusionStateMachine`) is the next planned milestone in [`Plan/radio_sync_multi_radio_plan.md`](Plan/radio_sync_multi_radio_plan.md).
 - **Next Tasks / Unfinished Work:** Begin Phase 2 (`sc-engine` dynamic multi-radio polling & generalized Exclusion Engine).
+
+### 2026-12-10 18:22 | Claude / Antigravity (Windows Dev Workstation)
+- **Phase:** ScanScribe Radio-Sync — Multi-Radio Phase 2 (N-Radio Sync Engine & Generalized Mutual Exclusion)
+- **Work Performed:**
+  - Extended [`EngineStateSnapshot`](crates/sc-engine/src/lib.rs) with `#[serde(default, skip_serializing_if = "Vec::is_empty")] pub extra_scanners: Vec<ScannerStatus>`, `all_statuses()`, and `status_by_id()` so 2-radio JSON snapshots remain byte-identical to `fixtures/api/initial_state.json`.
+  - Generalized [`ExclusionStateMachine`](crates/sc-engine/src/lib.rs) (`prev_receiving: HashMap<String, bool>`, `resolve_sync_conflicts`, `step_all`, and backwards-compatible `step`) to arbitrate simultaneous collisions and hang-time holds across 1..N scanners while respecting `enable_sync` and `PriorityMode`.
+  - Refactored [`SyncManager`](crates/sc-engine/src/lib.rs) (`ScannerSlot<T>`, `SlotPollSpec<T>`, `with_driver_map`, `with_drivers`, `new_hardware`, `build_dispatch_payload`, `apply_detected_model`, `apply_audio_stream_config`, `update_config`, `poll_once_sync`, `manual_skip`, independent N-radio `JoinSet` poll/skip tasks in `start()`, and `stop()`) to dynamically manage arbitrary radios, look up per-radio templates across `all_scanners()`, and clean up removed audio streams/drivers on reload.
+  - Updated [`compute_recording_indicator`](crates/sc-desktop/src/lib.rs) and `test_background_recording_indicator_logic` to inspect every configured radio via `state.config.all_scanners()` and `state.status_by_id(...)`.
+  - Added [`test_three_scanner_n_way_mutual_exclusion_and_sync_disabled_mode`](crates/sc-engine/src/lib.rs) and [`test_extra_scanner_templates_fault_isolation_and_dynamic_update_config`](crates/sc-engine/src/lib.rs) verifying 3-radio collision abort, `enable_sync = false` simultaneous capture, fault isolation, custom extra-radio feeder templates, live 4-radio addition, and 2-radio wire-format cleanup.
+  - Ticked all Phase 2 checkboxes in [`Plan/radio_sync_multi_radio_plan.md`](Plan/radio_sync_multi_radio_plan.md).
+- **Intentional Behaviour Deviations from Python:** Engine internals generalized from fixed `scanner_a`/`scanner_b` tuples to dynamic ID-keyed slots (`scanner_a`, `scanner_b`, `extra_scanners`), maintaining 2-radio API/fixture compatibility.
+- **Live Capture Impact:** Pending VM 123 deploy below.
+- **Verification Performed:**
+  - Windows gate: `cargo fmt --all -- --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace --no-fail-fast` (58 passed, 0 failed across all crates).
+- **Gotchas / Warnings for Next Model:**
+  - Phase 3 (`sc-audio` N-producer SPSC `RtLoopbackShared` & multi-radio loopback mixer) is the next milestone; Phase 2 loopback output still mixes primary channels while Phase 2 recording/VOX/dispatch handles N streams cleanly.
+- **Next Tasks / Unfinished Work:** Push `rust`, deploy/verify live on VM 123, then begin Phase 3 (`sc-audio` N-channel loopback mixer).

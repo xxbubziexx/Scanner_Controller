@@ -29,10 +29,10 @@
 ## Phase 2 — N-Radio Sync Engine & Generalized Mutual Exclusion (`sc-engine`)
 *Replace fixed `scanner_a`/`scanner_b` tuples inside `SyncManager` with dynamic N-scanner driver slots and N-way exclusion arbitration.*
 
-- [ ] Refactor `SyncManager` hardware driver slots, status map, and `tokio::task::spawn_blocking` pollers from two fixed fields (`scanner_a`, `scanner_b`) to dynamic maps keyed by `scanner_id` while continuing independent per-radio polling (one stalled port never stalls N-1 healthy radios)
-- [ ] Generalize `ExclusionStateMachine` from 2-way comparison to N-way arbitration: any enabled active call holds `(tgid|freq) -> holder_id`; conflicting radios are suppressed/skipped according to configurable `PriorityMode` (`EqualPeers`, ordered priority list, or `DepartmentPriority`)
-- [ ] Expand `EngineStateSnapshot` to include `scanners: HashMap<String, ScannerStatus>` (or ordered map) while keeping legacy top-level `scanner_a` / `scanner_b` aliases during transition for existing API consumers
-- [ ] Update `sc-desktop::compute_recording_indicator` to scan `all_scanners()` dynamically
+- [x] Refactor `SyncManager` hardware driver slots, status map, and `tokio::task::spawn_blocking` pollers from two fixed fields (`scanner_a`, `scanner_b`) to dynamic maps keyed by `scanner_id` while continuing independent per-radio polling (one stalled port never stalls N-1 healthy radios)
+- [x] Generalize `ExclusionStateMachine` from 2-way comparison to N-way arbitration: any enabled active call holds `(tgid|freq) -> holder_id`; conflicting radios are suppressed/skipped according to configurable `PriorityMode` (`EqualPeers`, ordered priority list, or `DepartmentPriority`)
+- [x] Expand `EngineStateSnapshot` to include `extra_scanners: Vec<ScannerStatus>` (with `all_statuses()` / `status_by_id()` helpers and `skip_serializing_if = "Vec::is_empty"`) while keeping legacy top-level `scanner_a` / `scanner_b` aliases during transition for existing API consumers
+- [x] Update `sc-desktop::compute_recording_indicator` to scan `all_scanners()` dynamically
 
 **Exit Gate:** Deterministic multi-radio simulation tests with 3+ simulated scanners (`BCD436HP`, `BCD996P2`, `SDS200`) proving independent polling, N-way duplicate call abort, and single-radio capture with Exclusion Sync disabled.
 
