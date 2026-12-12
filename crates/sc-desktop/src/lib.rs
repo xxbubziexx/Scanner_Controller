@@ -104,12 +104,15 @@ impl SingleInstanceGuard {
     }
 }
 
+/// Default HTTP/WebSocket port for Radio-Sync (chosen to avoid `ScanScribe` on port 8000).
+pub const DEFAULT_PORT: u16 = 8080;
+
 /// Configuration for the [`sc-desktop`] application shell.
 #[derive(Debug, Clone)]
 pub struct DesktopShellConfig {
     /// Local bind host (default `"127.0.0.1"`).
     pub host: String,
-    /// Local HTTP/WebSocket port (default `8000`).
+    /// Local HTTP/WebSocket port (default `8080`).
     pub port: u16,
     /// Single-instance lock port (default `45891`).
     pub lock_port: u16,
@@ -125,7 +128,7 @@ impl Default for DesktopShellConfig {
     fn default() -> Self {
         Self {
             host: "127.0.0.1".to_string(),
-            port: 8000,
+            port: DEFAULT_PORT,
             lock_port: 45_891,
             start_minimized: false,
             minimize_to_tray: true,
@@ -333,5 +336,13 @@ mod tests {
             compute_recording_indicator(&snap),
             RecordingIndicator::Disabled
         );
+    }
+
+    #[test]
+    fn test_desktop_shell_default_port_avoids_scanscribe_8000() {
+        let cfg = DesktopShellConfig::default();
+        assert_eq!(DEFAULT_PORT, 8080);
+        assert_eq!(cfg.port, 8080);
+        assert_ne!(cfg.port, 8000);
     }
 }

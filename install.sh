@@ -18,7 +18,7 @@ NC='\033[0m' # No Color
 # Default parameters
 DEFAULT_INSTALL_DIR="/opt/scanner_controller"
 DEFAULT_INBOX_DIR="/var/scanscribe/inbox"
-DEFAULT_PORT=8000
+DEFAULT_PORT=8080
 
 INSTALL_MODE="auto" # "system" or "local" or "auto"
 TARGET_DIR=""

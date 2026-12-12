@@ -11,7 +11,7 @@ The compiled binary `scanner-controller` (`scanner-controller.exe` on Windows) i
 | Platform | Command / Shortcut | Description |
 |---|---|---|
 | **Windows** | Double-click `run_rust_app.bat` or run `.\run_rust_app.bat` | Launches release binary in Desktop App mode |
-| **Windows** | `.\dist\scanner-controller.exe` | Direct execution with default settings (`http://127.0.0.1:8000`) |
+| **Windows** | `.\dist\scanner-controller.exe` | Direct execution with default settings (`http://127.0.0.1:8080`) |
 | **Linux / Pi** | `scanner-controller serve --host 0.0.0.0 --no-browser` | Headless daemon mode for background service |
 | **Linux / Pi** | `sudo systemctl restart scanscribe-scanner` | Systemd service management |
 
@@ -42,11 +42,11 @@ SUBCOMMANDS:
 Runs the in-process controller, enforces a single-instance guard on port `45891` (so two instances never fight over the same serial COM port), and opens a chromeless native app window to the UI.
 
 ```bat
-# Default launch (binds 127.0.0.1:8000, loads config.json, opens window)
+# Default launch (binds 127.0.0.1:8080, loads config.json, opens window)
 scanner-controller.exe
 
 # Custom port or config file
-scanner-controller.exe desktop --port 8080 --config C:\path\to\config.json
+scanner-controller.exe desktop --port 8085 --config C:\path\to\config.json
 
 # Start minimized in background (daemon-like, no window popup)
 scanner-controller.exe desktop --start-minimized
@@ -54,7 +54,7 @@ scanner-controller.exe desktop --start-minimized
 
 **Options:**
 - `--host <IP>`: Local address to bind (default: `127.0.0.1`).
-- `--port <PORT>`: Web dashboard port (default: `8000`).
+- `--port <PORT>`: Web dashboard port (default: `8080`).
 - `--config <PATH>`: Explicit path to `config.json` (defaults to `./config.json` or `../config.json`).
 - `--start-minimized`: Run in background without popping open a foreground window.
 
@@ -65,7 +65,7 @@ Ideal for servers, Raspberry Pi nodes, Docker containers, and `systemd` backgrou
 
 ```bash
 # Run headless on all interfaces (accessible from other computers on the LAN)
-./scanner-controller serve --host 0.0.0.0 --port 8000 --no-browser
+./scanner-controller serve --host 0.0.0.0 --port 8080 --no-browser
 
 # Run with explicit config path
 ./scanner-controller serve --config /opt/scanner_controller/config.json --no-browser
@@ -73,7 +73,7 @@ Ideal for servers, Raspberry Pi nodes, Docker containers, and `systemd` backgrou
 
 **Options:**
 - `--host <IP>`: Interface address to bind (`127.0.0.1` for local-only, `0.0.0.0` for LAN access).
-- `--port <PORT>`: Web dashboard port (default: `8000`).
+- `--port <PORT>`: Web dashboard port (default: `8080`).
 - `--config <PATH>`: Path to `config.json`.
 - `--no-browser`: Do not attempt to spawn a web browser on startup.
 

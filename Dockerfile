@@ -42,6 +42,6 @@ ENV SCANNER_A_PORT=/dev/ttyACM0
 ENV SCANNER_B_PORT=/dev/ttyACM1
 ENV RUST_LOG=info
 
-EXPOSE 8000
+EXPOSE 8080
 
-CMD ["/usr/local/bin/scanner-controller", "serve", "--host", "0.0.0.0", "--port", "8000", "--no-browser"]
+CMD ["/usr/local/bin/scanner-controller", "serve", "--host", "0.0.0.0", "--port", "8080", "--no-browser"]

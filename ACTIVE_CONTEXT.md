@@ -563,3 +563,19 @@ This living document is the **shared memory** between AI models, human developer
 - **Gotchas / Warnings for Next Model:**
   - Phase 3 (`sc-audio` N-producer SPSC `RtLoopbackShared` & multi-radio loopback mixer) is the next milestone; Phase 2 loopback output still mixes primary channels while recording/VOX/dispatch handles N streams cleanly.
 - **Next Tasks / Unfinished Work:** Begin Phase 3 (`sc-audio` N-channel loopback mixer).
+
+### 2026-12-11 18:34 | Claude / Antigravity (Windows Dev Workstation)
+- **Phase:** Post-Phase 2 Hotfix — Default Port Isolation (`8000` -> `8080`)
+- **Work Performed:**
+  - Changed Radio-Sync default web/API port from `8000` to `8080` so it never shadows ScanScribe's `0.0.0.0:8000` listener on Windows or Linux, aligning with ScanScribe onboarding's existing `127.0.0.1:8080` default.
+  - Exported `DEFAULT_PORT = 8080` and added `test_desktop_shell_default_port_avoids_scanscribe_8000` in [`crates/sc-desktop/src/lib.rs`](crates/sc-desktop/src/lib.rs).
+  - Updated CLI `Desktop` / `Serve` / default-launch port bindings in [`bins/scanner-controller/src/main.rs`](bins/scanner-controller/src/main.rs).
+  - Updated `--port` / `DEFAULT_PORT` / `EXPOSE` defaults to `8080` in [`scanscribe-scanner.service`](scanscribe-scanner.service), [`install.sh`](install.sh), [`Dockerfile`](Dockerfile), [`docs/COMMAND_GUIDE.md`](docs/COMMAND_GUIDE.md), and [`README.md`](README.md) while keeping `sc-core` webhook URLs (`localhost:8000`) targeting ScanScribe intact.
+- **Intentional Behaviour Deviations from Python:** Legacy Python backend defaulted to `8000`; Radio-Sync now defaults to `8080` (`--port 8080`) so both ScanScribe and Radio-Sync run side-by-side without port conflicts.
+- **Live Capture Impact:** Stopped stale Windows `scanner-controller.exe` (`PID 12200`) shadowing `127.0.0.1:8000` and rebuilt release binary; ScanScribe (`0.0.0.0:8000`, `PID 18772`) immediately restored (`HTTP 200`). Pending VM 123 service switch below.
+- **Verification Performed:**
+  - Windows gate: `cargo fmt --all -- --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace --no-fail-fast` (59 passed, 0 failed), `cargo build --release --bin scanner-controller` (`44.01s`).
+  - Port check: `netstat -ano` confirms only ScanScribe (`PID 18772`) listening on `8000`; `GET http://127.0.0.1:8000/` returns `200`.
+- **Gotchas / Warnings for Next Model:**
+  - VM 123 user service (`~/.config/systemd/user/scanscribe-scanner.service`) switches from `--port 8000` to `--port 8080` in the deploy below; external bookmarks pointing to `http://192.168.10.149:8000` should use `:8080`.
+- **Next Tasks / Unfinished Work:** Deploy and switch VM 123 to port `8080`, then proceed to Phase 3 (`sc-audio` N-channel loopback mixer).

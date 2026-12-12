@@ -1,7 +1,7 @@
 //! `scanner-controller` CLI and headless/web server binary.
 //!
 //! Subcommands:
-//! - `scanner-controller` / `scanner-controller serve`: Starts the Mutual Exclusion Engine + Web Dashboard (`http://127.0.0.1:8000`).
+//! - `scanner-controller` / `scanner-controller serve`: Starts the Mutual Exclusion Engine + Web Dashboard (`http://127.0.0.1:8080`).
 //! - `scanner-controller detect`: Probes serial COM/TTY ports and optional LAN UDP scanners.
 //! - `scanner-controller probe-keypad`: Tests raw `KEY` commands against a connected Uniden scanner.
 
@@ -43,7 +43,7 @@ enum Commands {
         host: String,
 
         /// TCP port for the embedded UI and REST/WebSocket API.
-        #[arg(long, default_value_t = 8000)]
+        #[arg(long, default_value_t = sc_desktop::DEFAULT_PORT)]
         port: u16,
 
         /// Path to config.json (defaults to ./config.json or ../config.json).
@@ -62,7 +62,7 @@ enum Commands {
         host: String,
 
         /// TCP port for the web dashboard and REST/WebSocket API.
-        #[arg(long, default_value_t = 8000)]
+        #[arg(long, default_value_t = sc_desktop::DEFAULT_PORT)]
         port: u16,
 
         /// Path to config.json (defaults to ./config.json or ../config.json).
@@ -403,7 +403,7 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     match cli.command {
-        None => run_desktop("127.0.0.1", 8000, None, false).await,
+        None => run_desktop("127.0.0.1", sc_desktop::DEFAULT_PORT, None, false).await,
         Some(Commands::Desktop {
             host,
             port,

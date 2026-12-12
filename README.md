@@ -55,7 +55,7 @@ sudo ./install.sh --system --start
 | `--user <username>` | Target user to own files and run the systemd service | `$SUDO_USER` or current user |
 | `--service` / `--no-service` | Enable or skip systemd service installation | Enabled in `--system` |
 | `--start` | Start the systemd service immediately after install | Disabled |
-| `--port <port>` | Web UI & API port | `8000` |
+| `--port <port>` | Web UI & API port | `8080` |
 | `--inbox <path>` | ScanScribe recording inbox destination directory | `/var/scanscribe/inbox` |
 | `--no-deps` | Skip system package manager (`apt`/`dnf`/`pacman`) | Disabled |
 | `-y`, `--yes`, `--non-interactive` | Accept all prompts and run non-interactively | Disabled |
@@ -106,7 +106,7 @@ dist\ScannerControllerGUI.exe
 # Or directly:
 python server.py
 ```
-Open your browser at `http://127.0.0.1:8000` to access the web controller.
+Open your browser at `http://127.0.0.1:8080` to access the web controller.
 
 ---
 
