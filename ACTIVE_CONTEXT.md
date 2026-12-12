@@ -598,3 +598,16 @@ This living document is the **shared memory** between AI models, human developer
 - **Gotchas / Warnings for Next Model:**
   - Web UI IP/port edits persist to `config.json` immediately and take effect on next Radio-Sync start/restart (unless overridden by `--host`/`--port` CLI flags).
 - **Next Tasks / Unfinished Work:** Proceed to Phase 3 (`sc-audio` N-channel loopback mixer).
+
+### 2026-12-12 11:38 | Claude / Antigravity (Windows Dev Workstation)
+- **Phase:** Post-Phase 2 UI Cleanup — Remove `.json` Sidecar Metadata Option
+- **Work Performed:**
+  - Removed the `Write Companion .json Sidecar Metadata` checkbox (`#cfg_feeder_sidecar_json`) from [`static/index.html`](static/index.html) and updated [`static/app.js`](static/app.js) so saving Settings sets `cfg.feeder.enable_sidecar_json = false`.
+  - Retained `ScanScribeFeederConfig::enable_sidecar_json` in `sc-core` / `sc-feeder` so existing `config.json` files and golden fixtures (`fixtures/api/initial_state.json`, `fixtures/config.production.json`) remain compatible.
+- **Intentional Behaviour Deviations from Python:** Sidecar `.json` option hidden from Web UI Settings and disabled on save while backend config schema stays backwards-compatible.
+- **Live Capture Impact:** Pending VM 123 deploy below.
+- **Verification Performed:**
+  - Static check: `node --check static/app.js` passed; zero emojis (`ord >= 0x2600`) across `static/index.html`, `static/app.js`, and `static/style.css`.
+  - Windows gate: `cargo fmt --all -- --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace --no-fail-fast` (61 passed, 0 failed), `cargo build --release --bin scanner-controller` (`14.13s`).
+- **Gotchas / Warnings for Next Model:** None.
+- **Next Tasks / Unfinished Work:** Deploy to VM 123 (`192.168.10.149`), then proceed to Phase 3 (`sc-audio` N-channel loopback mixer).

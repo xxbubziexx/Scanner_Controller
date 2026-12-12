@@ -1302,7 +1302,6 @@ function populateSettingsFormFromConfig(cfg) {
     document.getElementById("cfg_feeder_format").value = cfg.feeder.audio_format || "MP3";
     document.getElementById("cfg_feeder_sample_rate").value = String(cfg.feeder.sample_rate || 16000);
     document.getElementById("cfg_feeder_proscan_tags").checked = cfg.feeder.enable_proscan_tags !== false;
-    document.getElementById("cfg_feeder_sidecar_json").checked = cfg.feeder.enable_sidecar_json !== false;
   }
 
   const srvHost = (cfg.server && cfg.server.host) ? cfg.server.host : "127.0.0.1";
@@ -1495,7 +1494,7 @@ async function saveConfiguration(event) {
       cfg.feeder.inbox_directory = outDirEl.value.trim();
     }
     cfg.feeder.enable_proscan_tags = document.getElementById("cfg_feeder_proscan_tags").checked;
-    cfg.feeder.enable_sidecar_json = document.getElementById("cfg_feeder_sidecar_json").checked;
+    cfg.feeder.enable_sidecar_json = false;
   }
 
   const hostModeEl = document.getElementById("cfg_server_host_mode");
