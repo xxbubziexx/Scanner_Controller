@@ -285,7 +285,78 @@ impl Default for AudioLoopbackConfig {
     }
 }
 
-/// Top-level application configuration containing scanner slots, sync rules, feeder, and loopback.
+/// Default HTTP/WebSocket bind IP address (`127.0.0.1`, localhost-only).
+pub const DEFAULT_SERVER_HOST: &str = "127.0.0.1";
+
+/// Default HTTP/WebSocket bind port (`8080`, avoiding `ScanScribe` on `8000`).
+pub const DEFAULT_SERVER_PORT: u16 = 8080;
+
+fn default_server_host() -> String {
+    DEFAULT_SERVER_HOST.to_string()
+}
+
+const fn default_server_port() -> u16 {
+    DEFAULT_SERVER_PORT
+}
+
+/// Web dashboard and REST/WebSocket server bind configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerConfig {
+    #[serde(default = "default_server_host")]
+    pub host: String,
+    #[serde(default = "default_server_port")]
+    pub port: u16,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            host: default_server_host(),
+            port: default_server_port(),
+        }
+    }
+}
+
+impl ServerConfig {
+    /// Returns `true` when both `host` and `port` match the built-in defaults (`127.0.0.1:8080`).
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        self.host.trim() == DEFAULT_SERVER_HOST && self.port == DEFAULT_SERVER_PORT
+    }
+
+    /// Validates that `host` parses as an IPv4/IPv6 address and `port` is non-zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidBindHost`] or [`ConfigError::InvalidBindPort`].
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let trimmed = self.host.trim();
+        if trimmed.parse::<std::net::IpAddr>().is_err() {
+            return Err(ConfigError::InvalidBindHost(self.host.clone()));
+        }
+        if self.port == 0 {
+            return Err(ConfigError::InvalidBindPort(self.port));
+        }
+        Ok(())
+    }
+
+    /// Parses the configured `host` and `port` into a [`std::net::SocketAddr`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidBindHost`] or [`ConfigError::InvalidBindPort`].
+    pub fn socket_addr(&self) -> Result<std::net::SocketAddr, ConfigError> {
+        self.validate()?;
+        let ip: std::net::IpAddr = self
+            .host
+            .trim()
+            .parse()
+            .map_err(|_| ConfigError::InvalidBindHost(self.host.clone()))?;
+        Ok(std::net::SocketAddr::new(ip, self.port))
+    }
+}
+
+/// Top-level application configuration containing scanner slots, sync rules, feeder, loopback, and server binding.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
     pub scanner_a: ScannerConfig,
@@ -298,6 +369,8 @@ pub struct AppConfig {
     pub feeder: ScanScribeFeederConfig,
     #[serde(default)]
     pub audio_loopback: AudioLoopbackConfig,
+    #[serde(default, skip_serializing_if = "ServerConfig::is_default")]
+    pub server: ServerConfig,
 }
 
 impl Default for AppConfig {
@@ -345,6 +418,7 @@ impl Default for AppConfig {
             sync: SyncConfig::default(),
             feeder: ScanScribeFeederConfig::default(),
             audio_loopback: AudioLoopbackConfig::default(),
+            server: ServerConfig::default(),
         }
     }
 }
@@ -553,6 +627,7 @@ impl AppConfig {
             sc.validate()?;
         }
         self.feeder.validate()?;
+        self.server.validate()?;
         Ok(())
     }
 }

@@ -1210,6 +1210,13 @@ function updateEngineRules() {
   }
 }
 
+function toggleServerHostUI() {
+  const modeEl = document.getElementById("cfg_server_host_mode");
+  const customEl = document.getElementById("cfg_server_host_custom");
+  if (!modeEl || !customEl) return;
+  customEl.style.display = modeEl.value === "CUSTOM" ? "block" : "none";
+}
+
 function populateSettingsFormFromConfig(cfg) {
   const scA = (currentAppState && currentAppState.scanner_a) || {};
   const scB = (currentAppState && currentAppState.scanner_b) || {};
@@ -1296,6 +1303,25 @@ function populateSettingsFormFromConfig(cfg) {
     document.getElementById("cfg_feeder_sample_rate").value = String(cfg.feeder.sample_rate || 16000);
     document.getElementById("cfg_feeder_proscan_tags").checked = cfg.feeder.enable_proscan_tags !== false;
     document.getElementById("cfg_feeder_sidecar_json").checked = cfg.feeder.enable_sidecar_json !== false;
+  }
+
+  const srvHost = (cfg.server && cfg.server.host) ? cfg.server.host : "127.0.0.1";
+  const srvPort = (cfg.server && cfg.server.port) ? cfg.server.port : 8080;
+  const hostModeEl = document.getElementById("cfg_server_host_mode");
+  const hostCustomEl = document.getElementById("cfg_server_host_custom");
+  const portEl = document.getElementById("cfg_server_port");
+  if (hostModeEl && hostCustomEl) {
+    if (srvHost === "127.0.0.1" || srvHost === "0.0.0.0") {
+      hostModeEl.value = srvHost;
+      hostCustomEl.value = "";
+    } else {
+      hostModeEl.value = "CUSTOM";
+      hostCustomEl.value = srvHost;
+    }
+    toggleServerHostUI();
+  }
+  if (portEl) {
+    portEl.value = String(srvPort);
   }
 
   populateAudioDeviceDropdowns(false);
@@ -1470,6 +1496,33 @@ async function saveConfiguration(event) {
     }
     cfg.feeder.enable_proscan_tags = document.getElementById("cfg_feeder_proscan_tags").checked;
     cfg.feeder.enable_sidecar_json = document.getElementById("cfg_feeder_sidecar_json").checked;
+  }
+
+  const hostModeEl = document.getElementById("cfg_server_host_mode");
+  const hostCustomEl = document.getElementById("cfg_server_host_custom");
+  const portEl = document.getElementById("cfg_server_port");
+  if (hostModeEl && portEl) {
+    const chosenHost = hostModeEl.value === "CUSTOM"
+      ? (hostCustomEl ? hostCustomEl.value.trim() : "")
+      : hostModeEl.value;
+    const chosenPort = parseInt(portEl.value, 10);
+    if (!chosenHost) {
+      setSettingsSaveError("Bind IP address cannot be empty.");
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.innerText = "Save & Apply";
+      }
+      return;
+    }
+    if (!Number.isInteger(chosenPort) || chosenPort < 1 || chosenPort > 65535) {
+      setSettingsSaveError("Web UI / API Port must be between 1 and 65535.");
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.innerText = "Save & Apply";
+      }
+      return;
+    }
+    cfg.server = { host: chosenHost, port: chosenPort };
   }
 
   try {

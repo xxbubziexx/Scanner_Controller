@@ -402,7 +402,7 @@
             <span class="tab-pill" id="tabPillB">ON</span>
           </button>
           <button type="button" class="settings-tab-btn" data-tab="recording" onclick="switchSettingsTab('recording')">
-            <span>Recording &amp; Output</span>
+            <span>Recording &amp; Network</span>
           </button>
         </div>
 
@@ -647,6 +647,28 @@
                   <input type="checkbox" id="cfg_feeder_sidecar_json" checked>
                   <span>Write Companion .json Sidecar Metadata</span>
                 </label>
+              </div>
+            </div>
+
+            <h3 style="font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; margin: 18px 0 12px; color: var(--cyan-accent);">Web Server &amp; Network Binding</h3>
+            <div class="rule-grid">
+              <div class="form-group">
+                <label for="cfg_server_host_mode">Bind IP Address</label>
+                <select id="cfg_server_host_mode" class="form-select" onchange="toggleServerHostUI()">
+                  <option value="127.0.0.1" selected>127.0.0.1 (Localhost Only)</option>
+                  <option value="0.0.0.0">0.0.0.0 (All Interfaces / LAN)</option>
+                  <option value="CUSTOM">Custom IP Address...</option>
+                </select>
+                <input type="text" id="cfg_server_host_custom" class="form-input" style="display: none; margin-top: 6px;" placeholder="e.g. 192.168.10.149 or ::1">
+              </div>
+              <div class="form-group">
+                <label for="cfg_server_port">Web UI / API Port</label>
+                <input type="number" id="cfg_server_port" class="form-input" min="1" max="65535" value="8080">
+              </div>
+              <div class="form-group full-width">
+                <span style="font-size: 12px; color: var(--text-dim);">
+                  Saved to config.json and applied on Radio-Sync restart (ScanScribe uses port 8000; default 127.0.0.1:8080). CLI --host / --port flags take precedence.
+                </span>
               </div>
             </div>
 

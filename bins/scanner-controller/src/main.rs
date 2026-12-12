@@ -38,13 +38,13 @@ struct Cli {
 enum Commands {
     /// Launch the Desktop Application Shell (single-instance lock + embedded engine + native app window).
     Desktop {
-        /// Host address to bind (default 127.0.0.1).
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
+        /// Host IP address to bind (overrides `config.json` `server.host`, default 127.0.0.1).
+        #[arg(long)]
+        host: Option<String>,
 
-        /// TCP port for the embedded UI and REST/WebSocket API.
-        #[arg(long, default_value_t = sc_desktop::DEFAULT_PORT)]
-        port: u16,
+        /// TCP port for the embedded UI and REST/WebSocket API (overrides `config.json` `server.port`, default 8080).
+        #[arg(long)]
+        port: Option<u16>,
 
         /// Path to config.json (defaults to ./config.json or ../config.json).
         #[arg(long)]
@@ -57,13 +57,13 @@ enum Commands {
 
     /// Start the headless/web Scanner Sync Engine and Web Control Dashboard.
     Serve {
-        /// Host address to bind (e.g. 127.0.0.1 or 0.0.0.0).
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
+        /// Host IP address to bind (overrides `config.json` `server.host`, default 127.0.0.1).
+        #[arg(long)]
+        host: Option<String>,
 
-        /// TCP port for the web dashboard and REST/WebSocket API.
-        #[arg(long, default_value_t = sc_desktop::DEFAULT_PORT)]
-        port: u16,
+        /// TCP port for the web dashboard and REST/WebSocket API (overrides `config.json` `server.port`, default 8080).
+        #[arg(long)]
+        port: Option<u16>,
 
         /// Path to config.json (defaults to ./config.json or ../config.json).
         #[arg(long)]
@@ -195,8 +195,8 @@ fn spawn_shutdown_watcher(shutdown_token: CancellationToken) {
 
 #[allow(clippy::print_stdout)]
 async fn run_serve(
-    host: &str,
-    port: u16,
+    host: Option<&str>,
+    port: Option<u16>,
     explicit_cfg: Option<PathBuf>,
     no_browser: bool,
     lock_port: u16,
@@ -222,16 +222,25 @@ async fn run_serve(
         AppConfig::default()
     };
 
-    let addr: SocketAddr = format!("{host}:{port}")
+    let effective_host = host
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| config.server.host.trim());
+    let effective_port = port.unwrap_or(config.server.port);
+    anyhow::ensure!(
+        effective_port > 0,
+        "Invalid bind port {effective_port}; port must be between 1 and 65535"
+    );
+    let ip: std::net::IpAddr = effective_host
         .parse()
-        .with_context(|| format!("Invalid bind address {host}:{port}"))?;
+        .with_context(|| format!("Invalid bind IP address '{effective_host}'"))?;
+    let addr = SocketAddr::new(ip, effective_port);
 
     let shutdown_token = CancellationToken::new();
     spawn_shutdown_watcher(shutdown_token.clone());
 
     if !no_browser {
-        let browser_host = if host == "0.0.0.0" { "127.0.0.1" } else { host };
-        let url = format!("http://{browser_host}:{port}");
+        let url = sc_desktop::format_browser_url(addr);
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(800));
             try_open_browser(&url);
@@ -243,8 +252,8 @@ async fn run_serve(
 }
 
 async fn run_desktop(
-    host: &str,
-    port: u16,
+    host: Option<&str>,
+    port: Option<u16>,
     explicit_cfg: Option<PathBuf>,
     start_minimized: bool,
 ) -> Result<()> {
@@ -260,12 +269,25 @@ async fn run_desktop(
         AppConfig::default()
     };
 
+    let effective_host = host
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| config.server.host.trim());
+    let effective_port = port.unwrap_or(config.server.port);
+    anyhow::ensure!(
+        effective_port > 0,
+        "Invalid bind port {effective_port}; port must be between 1 and 65535"
+    );
+    let _: std::net::IpAddr = effective_host
+        .parse()
+        .with_context(|| format!("Invalid bind IP address '{effective_host}'"))?;
+
     let shutdown_token = CancellationToken::new();
     spawn_shutdown_watcher(shutdown_token.clone());
 
     let shell_cfg = DesktopShellConfig {
-        host: host.to_string(),
-        port,
+        host: effective_host.to_string(),
+        port: effective_port,
         start_minimized,
         config_path: Some(cfg_path),
         ..DesktopShellConfig::default()
@@ -403,13 +425,13 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     match cli.command {
-        None => run_desktop("127.0.0.1", sc_desktop::DEFAULT_PORT, None, false).await,
+        None => run_desktop(None, None, None, false).await,
         Some(Commands::Desktop {
             host,
             port,
             config,
             start_minimized,
-        }) => run_desktop(&host, port, config, start_minimized).await,
+        }) => run_desktop(host.as_deref(), port, config, start_minimized).await,
         Some(Commands::Serve {
             host,
             port,
@@ -417,7 +439,17 @@ async fn main() -> Result<()> {
             no_browser,
             lock_port,
             no_lock,
-        }) => run_serve(&host, port, config, no_browser, lock_port, no_lock).await,
+        }) => {
+            run_serve(
+                host.as_deref(),
+                port,
+                config,
+                no_browser,
+                lock_port,
+                no_lock,
+            )
+            .await
+        }
         Some(Commands::Detect {
             lan,
             active_ports,

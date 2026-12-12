@@ -36,4 +36,10 @@ pub enum ConfigError {
 
     #[error("Scanner ID '{0}' not found")]
     ScannerNotFound(String),
+
+    #[error("Invalid bind IP address: '{0}'. Use an IPv4/IPv6 address such as 127.0.0.1, 0.0.0.0, or ::1")]
+    InvalidBindHost(String),
+
+    #[error("Invalid bind port: {0}. Port must be between 1 and 65535")]
+    InvalidBindPort(u16),
 }

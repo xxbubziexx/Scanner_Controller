@@ -104,8 +104,11 @@ impl SingleInstanceGuard {
     }
 }
 
+/// Default HTTP/WebSocket bind IP for Radio-Sync.
+pub const DEFAULT_HOST: &str = sc_core::DEFAULT_SERVER_HOST;
+
 /// Default HTTP/WebSocket port for Radio-Sync (chosen to avoid `ScanScribe` on port 8000).
-pub const DEFAULT_PORT: u16 = 8080;
+pub const DEFAULT_PORT: u16 = sc_core::DEFAULT_SERVER_PORT;
 
 /// Configuration for the [`sc-desktop`] application shell.
 #[derive(Debug, Clone)]
@@ -127,13 +130,29 @@ pub struct DesktopShellConfig {
 impl Default for DesktopShellConfig {
     fn default() -> Self {
         Self {
-            host: "127.0.0.1".to_string(),
+            host: DEFAULT_HOST.to_string(),
             port: DEFAULT_PORT,
             lock_port: 45_891,
             start_minimized: false,
             minimize_to_tray: true,
             config_path: None,
         }
+    }
+}
+
+/// Formats a browser-navigable HTTP URL for a bound socket address, mapping unspecified
+/// addresses (`0.0.0.0` / `::`) to loopback (`127.0.0.1` / `[::1]`).
+#[must_use]
+pub fn format_browser_url(addr: SocketAddr) -> String {
+    match addr.ip() {
+        std::net::IpAddr::V4(v4) if v4.is_unspecified() => {
+            format!("http://127.0.0.1:{}", addr.port())
+        }
+        std::net::IpAddr::V4(v4) => format!("http://{v4}:{}", addr.port()),
+        std::net::IpAddr::V6(v6) if v6.is_unspecified() => {
+            format!("http://[::1]:{}", addr.port())
+        }
+        std::net::IpAddr::V6(v6) => format!("http://[{v6}]:{}", addr.port()),
     }
 }
 
@@ -202,12 +221,13 @@ pub async fn run_desktop_app(
     shell_cfg: DesktopShellConfig,
     shutdown_token: CancellationToken,
 ) -> Result<(), DesktopError> {
-    let browser_host = if shell_cfg.host == "0.0.0.0" {
-        "127.0.0.1"
-    } else {
-        shell_cfg.host.as_str()
-    };
-    let ui_url = format!("http://{browser_host}:{}", shell_cfg.port);
+    let ip: std::net::IpAddr = shell_cfg
+        .host
+        .trim()
+        .parse()
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    let addr = SocketAddr::new(ip, shell_cfg.port);
+    let ui_url = format_browser_url(addr);
 
     let _instance_guard = match SingleInstanceGuard::try_acquire(shell_cfg.lock_port) {
         Ok(guard) => guard,
@@ -224,10 +244,6 @@ pub async fn run_desktop_app(
         }
         Err(e) => return Err(e),
     };
-
-    let addr: SocketAddr = format!("{}:{}", shell_cfg.host, shell_cfg.port)
-        .parse()
-        .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], shell_cfg.port)));
 
     if shell_cfg.start_minimized {
         tracing::info!(

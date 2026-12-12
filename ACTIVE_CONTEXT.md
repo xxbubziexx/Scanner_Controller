@@ -580,3 +580,20 @@ This living document is the **shared memory** between AI models, human developer
 - **Gotchas / Warnings for Next Model:**
   - VM 123 Radio-Sync dashboard is now at `http://192.168.10.149:8080` (port `8000` left free for ScanScribe).
 - **Next Tasks / Unfinished Work:** Proceed to Phase 3 (`sc-audio` N-channel loopback mixer).
+
+### 2026-12-12 11:34 | Claude / Antigravity (Windows Dev Workstation)
+- **Phase:** Post-Phase 2 Feature — Configurable HTTP/WebSocket IP Binding (`server.host` / `server.port`)
+- **Work Performed:**
+  - Added `ServerConfig` (`host`, `port`, `DEFAULT_SERVER_HOST = "127.0.0.1"`, `DEFAULT_SERVER_PORT = 8080`, `is_default()`, `validate()`, `socket_addr()`) and `ConfigError::{InvalidBindHost, InvalidBindPort}` in [`crates/sc-core/src/error.rs`](crates/sc-core/src/error.rs), [`crates/sc-core/src/config.rs`](crates/sc-core/src/config.rs), and [`crates/sc-core/src/lib.rs`](crates/sc-core/src/lib.rs), with `skip_serializing_if = "ServerConfig::is_default"` on `AppConfig::server`.
+  - Wired `config.server` into [`bins/scanner-controller/src/main.rs`](bins/scanner-controller/src/main.rs) (`Desktop` & `Serve` `--host`/`--port` are now `Option` CLI overrides over `config.json`) and [`crates/sc-desktop/src/lib.rs`](crates/sc-desktop/src/lib.rs) (`DEFAULT_HOST`, `format_browser_url` handling IPv4/IPv6/unspecified addresses).
+  - Updated `handle_update_config` (`POST /api/config`) in [`crates/sc-server/src/lib.rs`](crates/sc-server/src/lib.rs) to trim/validate `new_config.server` and return `400 BAD_REQUEST` on invalid bind IP or port `0`.
+  - Renamed Tab 3 to **Recording & Network** and added **Web Server & Network Binding** controls (`#cfg_server_host_mode`, `#cfg_server_host_custom`, `#cfg_server_port`, `toggleServerHostUI`) in [`static/index.html`](static/index.html) and [`static/app.js`](static/app.js).
+  - Added [`test_server_config_validation_and_default_omission`](crates/sc-core/src/lib.rs) and [`test_post_config_persists_server_binding_and_rejects_invalid_ip`](crates/sc-server/src/lib.rs).
+- **Intentional Behaviour Deviations from Python:** Python server only accepted CLI `--host`/`--port`; Radio-Sync now persists `server.host` and `server.port` in `config.json` (and via Settings UI) while keeping CLI flags higher priority.
+- **Live Capture Impact:** Pending VM 123 deploy below.
+- **Verification Performed:**
+  - Static check: `node --check static/app.js` passed; zero emojis (`ord >= 0x2600`) across `static/index.html`, `static/app.js`, and `static/style.css`.
+  - Windows gate: `cargo fmt --all -- --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace --no-fail-fast` (61 passed, 0 failed including `test_api_contract_fixtures_parity`), `cargo build --release --bin scanner-controller` (`29.06s`).
+- **Gotchas / Warnings for Next Model:**
+  - Web UI IP/port edits persist to `config.json` immediately and take effect on next Radio-Sync start/restart (unless overridden by `--host`/`--port` CLI flags).
+- **Next Tasks / Unfinished Work:** Deploy to VM 123 (`192.168.10.149`), then proceed to Phase 3 (`sc-audio` N-channel loopback mixer).

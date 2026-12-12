@@ -309,7 +309,19 @@ async fn handle_health_check<T: Transport + Send + 'static>(
 async fn handle_update_config<T: Transport + Send + 'static>(
     State(state): State<Arc<ServerState<T>>>,
     Json(mut new_config): Json<AppConfig>,
-) -> Json<Value> {
+) -> Response {
+    new_config.server.host = new_config.server.host.trim().to_string();
+    if new_config.server.host.is_empty() {
+        new_config.server.host = sc_core::DEFAULT_SERVER_HOST.to_string();
+    }
+    if let Err(err) = new_config.server.validate() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "detail": err.to_string() })),
+        )
+            .into_response();
+    }
+
     if state.config_path.is_some() {
         let ports = tokio::task::spawn_blocking(list_available_ports)
             .await
@@ -321,16 +333,22 @@ async fn handle_update_config<T: Transport + Send + 'static>(
     state.save_config_if_configured(&mut new_config);
     mgr.update_config(new_config.clone());
     tracing::info!(
+        server_host = %new_config.server.host,
+        server_port = new_config.server.port,
         scanner_a_fn = ?new_config.scanner_a.filename_template,
         scanner_a_tit2 = ?new_config.scanner_a.tit2_template,
         scanner_b_fn = ?new_config.scanner_b.filename_template,
         scanner_b_tit2 = ?new_config.scanner_b.tit2_template,
         "Saved and applied updated configuration"
     );
-    Json(json!({
-        "status": "success",
-        "config": new_config
-    }))
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "success",
+            "config": new_config
+        })),
+    )
+        .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -1092,6 +1110,76 @@ mod tests {
         assert!(mp3_bytes
             .windows(b"155 Dispatch 1".len())
             .any(|w| w == b"155 Dispatch 1"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_post_config_persists_server_binding_and_rejects_invalid_ip() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("sc_server_bind_cfg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let cfg_path = temp_dir.join("config.json");
+
+        let cfg = AppConfig::default();
+        let mgr: SyncManager<ReplayTransport> = SyncManager::with_drivers(cfg, None, None);
+        let state = Arc::new(ServerState::new(mgr, Some(cfg_path.clone())));
+        let app = build_router(Arc::clone(&state));
+
+        // 1. Valid server bind configuration persists to config.json and /api/config
+        let mut valid_cfg = AppConfig::default();
+        valid_cfg.server.host = "0.0.0.0".to_string();
+        valid_cfg.server.port = 8085;
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&valid_cfg).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let disk_cfg = AppConfig::load_from_file(&cfg_path).unwrap();
+        assert_eq!(disk_cfg.server.host, "0.0.0.0");
+        assert_eq!(disk_cfg.server.port, 8085);
+
+        // 2. Invalid IP rejected with 400 BAD_REQUEST
+        let mut bad_ip = valid_cfg.clone();
+        bad_ip.server.host = "999.999.1.1".to_string();
+        let bad_ip_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&bad_ip).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_ip_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Port 0 rejected with 400 BAD_REQUEST
+        let mut bad_port = valid_cfg;
+        bad_port.server.port = 0;
+        let bad_port_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&bad_port).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_port_resp.status(), StatusCode::BAD_REQUEST);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

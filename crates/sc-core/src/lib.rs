@@ -8,7 +8,8 @@ pub mod error;
 pub mod status;
 
 pub use config::{
-    AppConfig, AudioLoopbackConfig, ScanScribeFeederConfig, ScannerConfig, SyncConfig,
+    AppConfig, AudioLoopbackConfig, ScanScribeFeederConfig, ScannerConfig, ServerConfig,
+    SyncConfig, DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT,
 };
 pub use enums::{
     AudioChannelMode, ConnectionMode, ExclusionMode, FeederMode, LockoutMethod, PriorityMode,
@@ -226,6 +227,62 @@ mod tests {
         assert!(matches!(
             cfg.remove_scanner("scanner_z"),
             Err(ConfigError::ScannerNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn test_server_config_validation_and_default_omission() {
+        let mut cfg = AppConfig::default();
+        let default_json = cfg.to_json_string().expect("serialize default config");
+        let parsed_val: serde_json::Value =
+            serde_json::from_str(&default_json).expect("valid json");
+        assert!(
+            parsed_val.get("server").is_none(),
+            "default server config should be omitted for golden fixture parity"
+        );
+
+        // Non-default IPv4 LAN bind round-trip
+        cfg.server = ServerConfig {
+            host: "0.0.0.0".to_string(),
+            port: 8090,
+        };
+        assert!(!cfg.server.is_default());
+        assert_eq!(
+            cfg.server.socket_addr().expect("valid IPv4 socket addr"),
+            "0.0.0.0:8090"
+                .parse::<std::net::SocketAddr>()
+                .expect("valid socket literal")
+        );
+        let serialized = cfg.to_json_string().expect("serialize custom server");
+        let reparsed = AppConfig::from_json_str(&serialized).expect("reparse custom server");
+        assert_eq!(reparsed.server, cfg.server);
+
+        // Non-default IPv6 loopback round-trip
+        let ipv6_cfg = ServerConfig {
+            host: "::1".to_string(),
+            port: 8081,
+        };
+        assert_eq!(
+            ipv6_cfg.socket_addr().expect("valid IPv6 socket addr"),
+            "[::1]:8081"
+                .parse::<std::net::SocketAddr>()
+                .expect("valid IPv6 socket literal")
+        );
+
+        // Invalid IP host rejected
+        let mut bad_ip = AppConfig::default();
+        bad_ip.server.host = "999.999.1.1".to_string();
+        assert!(matches!(
+            bad_ip.validate(),
+            Err(ConfigError::InvalidBindHost(_))
+        ));
+
+        // Port 0 rejected
+        let mut bad_port = AppConfig::default();
+        bad_port.server.port = 0;
+        assert!(matches!(
+            bad_port.validate(),
+            Err(ConfigError::InvalidBindPort(0))
         ));
     }
 }
