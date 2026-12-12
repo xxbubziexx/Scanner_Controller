@@ -590,10 +590,11 @@ This living document is the **shared memory** between AI models, human developer
   - Renamed Tab 3 to **Recording & Network** and added **Web Server & Network Binding** controls (`#cfg_server_host_mode`, `#cfg_server_host_custom`, `#cfg_server_port`, `toggleServerHostUI`) in [`static/index.html`](static/index.html) and [`static/app.js`](static/app.js).
   - Added [`test_server_config_validation_and_default_omission`](crates/sc-core/src/lib.rs) and [`test_post_config_persists_server_binding_and_rejects_invalid_ip`](crates/sc-server/src/lib.rs).
 - **Intentional Behaviour Deviations from Python:** Python server only accepted CLI `--host`/`--port`; Radio-Sync now persists `server.host` and `server.port` in `config.json` (and via Settings UI) while keeping CLI flags higher priority.
-- **Live Capture Impact:** Pending VM 123 deploy below.
+- **Live Capture Impact:** Clean user-service restart (`XDG_RUNTIME_DIR=/run/user/1000 systemctl --user restart scanscribe-scanner`) on VM 123; existing `config.json` and PulseAudio `BufferSize::Fixed(2048)` hotfix preserved cleanly.
 - **Verification Performed:**
   - Static check: `node --check static/app.js` passed; zero emojis (`ord >= 0x2600`) across `static/index.html`, `static/app.js`, and `static/style.css`.
   - Windows gate: `cargo fmt --all -- --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace --no-fail-fast` (61 passed, 0 failed including `test_api_contract_fixtures_parity`), `cargo build --release --bin scanner-controller` (`29.06s`).
+  - VM 123 deploy (`a59a55e`): stashed & cleanly popped `BufferSize::Fixed(2048)` hotfix in `crates/sc-audio/src/stream.rs`, ran `cargo test --workspace --no-fail-fast` (61 passed, 0 failed) and `cargo build --release --bin scanner-controller` (`21.91s`), restarted `scanscribe-scanner` (`active`), verified `GET http://127.0.0.1:8080/api/health` (`healthy`, `uptime_seconds: 3`, both `BCD436HP` and `BCD996P2` connected) and `GET http://127.0.0.1:8080/` renders `cfg_server_host_mode`.
 - **Gotchas / Warnings for Next Model:**
   - Web UI IP/port edits persist to `config.json` immediately and take effect on next Radio-Sync start/restart (unless overridden by `--host`/`--port` CLI flags).
-- **Next Tasks / Unfinished Work:** Deploy to VM 123 (`192.168.10.149`), then proceed to Phase 3 (`sc-audio` N-channel loopback mixer).
+- **Next Tasks / Unfinished Work:** Proceed to Phase 3 (`sc-audio` N-channel loopback mixer).
