@@ -621,9 +621,9 @@ This living document is the **shared memory** between AI models, human developer
   - Updated `on_squelch_open`, `on_squelch_close`, and `abort_session` in [`crates/sc-audio/src/stream.rs`](crates/sc-audio/src/stream.rs) to clear `pre_buffer` at session boundaries so prior channel audio cannot bleed into subsequent tracks.
   - Added 4 unit tests in [`crates/sc-audio/src/stream.rs`](crates/sc-audio/src/stream.rs): `test_is_different_channel_detection_cases`, `test_channel_switch_during_hang_time_splits_recordings_without_bleed`, `test_back_to_back_channel_switch_while_active_splits_recordings_cleanly`, and `test_same_channel_resume_during_hang_time_merges_single_track`.
 - **Intentional Behaviour Deviations from Python:** Legacy `SingleScannerAudioStream` blindly merged any hang-time or back-to-back call into the previous track regardless of TGID/frequency/channel change; Rust now splits into separate per-channel tracks cleanly.
-- **Live Capture Impact:** Pending VM 123 deploy below.
+- **Live Capture Impact:** Clean user-service restart (`XDG_RUNTIME_DIR=/run/user/1000 systemctl --user restart scanscribe-scanner`) on VM 123; existing `config.json` and PulseAudio `BufferSize::Fixed(2048)` hotfix auto-merged cleanly.
 - **Verification Performed:**
   - Windows gate: `cargo fmt --all -- --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace --no-fail-fast` (65 passed, 0 failed across all crates), `cargo build --release --bin scanner-controller` (`25.74s`).
-- **Gotchas / Warnings for Next Model:**
-  - VM 123 still carries the local uncommitted `BufferSize::Fixed(2048)` hotfix in `crates/sc-audio/src/stream.rs`; verify `git stash pop` merges cleanly without conflicts.
-- **Next Tasks / Unfinished Work:** Deploy and verify on VM 123 (`192.168.10.149`), then proceed to Phase 3 (`sc-audio` N-channel loopback mixer).
+  - VM 123 deploy (`d0a1f85`): stashed & auto-merged local `BufferSize::Fixed(2048)` hotfix in `crates/sc-audio/src/stream.rs` (line 1201, zero conflicts), ran `cargo test --workspace --no-fail-fast` (65 passed, 0 failed) and `cargo build --release --bin scanner-controller` (`21.53s`), restarted `scanscribe-scanner` (`active`), verified `GET http://127.0.0.1:8080/api/health` (`healthy`, `uptime_seconds: 3`, both `BCD436HP` and `BCD996P2` connected).
+- **Gotchas / Warnings for Next Model:** None.
+- **Next Tasks / Unfinished Work:** Proceed to Phase 3 (`sc-audio` N-channel loopback mixer).
