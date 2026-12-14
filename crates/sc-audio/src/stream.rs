@@ -197,6 +197,64 @@ pub fn merge_session_status(existing: &mut ScannerStatus, incoming: &ScannerStat
     }
 }
 
+fn names_conflict(a: &str, b: &str) -> bool {
+    let a_norm = a.trim().to_ascii_lowercase();
+    let b_norm = b.trim().to_ascii_lowercase();
+    if a_norm.is_empty() || b_norm.is_empty() || a_norm == b_norm {
+        return false;
+    }
+    // Uniden STS LCD lines truncate around 16 chars; tolerate long prefix truncations
+    // while keeping short numeric distinctions like "Law 1" vs "Law 10" separate.
+    if a_norm.len().min(b_norm.len()) >= 12
+        && (a_norm.starts_with(&b_norm) || b_norm.starts_with(&a_norm))
+    {
+        return false;
+    }
+    true
+}
+
+/// Returns `true` when `incoming` represents a different radio channel/talkgroup than `existing`,
+/// indicating that an active or hang-time recording session must split before recording resumes.
+#[must_use]
+pub fn is_different_channel(existing: &ScannerStatus, incoming: &ScannerStatus) -> bool {
+    let ex_tgid = existing
+        .tgid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let in_tgid = incoming
+        .tgid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let systems_differ = !is_generic_system(&existing.system_name)
+        && !is_generic_system(&incoming.system_name)
+        && names_conflict(&existing.system_name, &incoming.system_name);
+    let channels_differ = !is_generic_channel(&existing.channel_name)
+        && !is_generic_channel(&incoming.channel_name)
+        && names_conflict(&existing.channel_name, &incoming.channel_name);
+
+    // 1. Trunked talkgroup identity wins over voice-grant frequency hops on the same system.
+    if let (Some(t1), Some(t2)) = (ex_tgid, in_tgid) {
+        return !t1.eq_ignore_ascii_case(t2) || systems_differ;
+    }
+
+    // 2. Distinct RF frequency indicates a different conventional channel (or trunk <-> conv switch).
+    if let (Some(f1), Some(f2)) = (existing.frequency, incoming.frequency) {
+        if (f1 - f2).abs() > 0.0015 {
+            return true;
+        }
+    }
+
+    // 3. Fallback when TGID/frequency are missing or identical (e.g. different TGID vs conventional).
+    if ex_tgid.is_some() != in_tgid.is_some() && (channels_differ || systems_differ) {
+        return true;
+    }
+
+    channels_differ || systems_differ
+}
+
 /// Returns `true` if `status` contains valid channel/system or frequency/TGID metadata.
 ///
 /// Ported from `audio/recorder.py:410-414`.
@@ -756,39 +814,97 @@ impl SingleScannerAudioStream {
         self.live_level_pct.store(0, Ordering::Relaxed);
     }
 
-    /// Handles squelch open for this scanner (`audio/recorder.py:551-583`).
+    /// Handles squelch open for this scanner (`audio/recorder.py:551-583`), splitting cleanly if
+    /// the scanner jumped to a different channel/talkgroup during hang-time or mid-transmission.
     pub fn on_squelch_open(&self, status_snapshot: &ScannerStatus) {
-        let Ok(mut guard) = self.state.lock() else {
-            return;
+        let to_dispatch = {
+            let Ok(mut guard) = self.state.lock() else {
+                return;
+            };
+            if !guard.recording_enabled {
+                return;
+            }
+
+            if let Some(mut session) = guard.pending_release.take() {
+                if is_different_channel(&session.status, status_snapshot) {
+                    let pre_roll = guard.pre_buffer.get_preroll_bytes();
+                    guard.pre_buffer.clear();
+                    let new_session = ActiveCallSession::new(
+                        self.scanner_id.clone(),
+                        status_snapshot.clone(),
+                        pre_roll,
+                    );
+                    guard.active_session = Some(new_session);
+                    tracing::info!(
+                        scanner_id = %self.scanner_id,
+                        prev_channel = %session.status.channel_name,
+                        prev_tgid = ?session.status.tgid,
+                        new_channel = %status_snapshot.channel_name,
+                        new_tgid = ?status_snapshot.tgid,
+                        "Channel switch during hang-time -> Split recording"
+                    );
+                    Some(session)
+                } else {
+                    let gap_pcm = guard.pre_buffer.get_preroll_bytes();
+                    guard.pre_buffer.clear();
+                    session.append(&gap_pcm);
+                    merge_session_status(&mut session.status, status_snapshot);
+                    guard.active_session = Some(session);
+                    None
+                }
+            } else if let Some(active) = &mut guard.active_session {
+                if is_different_channel(&active.status, status_snapshot) {
+                    let Some(mut prev_session) = guard.active_session.take() else {
+                        return;
+                    };
+                    prev_session.last_active_time = now_unix_secs();
+                    guard.pre_buffer.clear();
+                    let new_session = ActiveCallSession::new(
+                        self.scanner_id.clone(),
+                        status_snapshot.clone(),
+                        Vec::new(),
+                    );
+                    guard.active_session = Some(new_session);
+                    tracing::info!(
+                        scanner_id = %self.scanner_id,
+                        prev_channel = %prev_session.status.channel_name,
+                        prev_tgid = ?prev_session.status.tgid,
+                        new_channel = %status_snapshot.channel_name,
+                        new_tgid = ?status_snapshot.tgid,
+                        "Channel switch while active -> Split recording"
+                    );
+                    Some(prev_session)
+                } else {
+                    merge_session_status(&mut active.status, status_snapshot);
+                    None
+                }
+            } else {
+                let pre_roll = guard.pre_buffer.get_preroll_bytes();
+                guard.pre_buffer.clear();
+                let session = ActiveCallSession::new(
+                    self.scanner_id.clone(),
+                    status_snapshot.clone(),
+                    pre_roll,
+                );
+                guard.active_session = Some(session);
+                tracing::info!(
+                    scanner_id = %self.scanner_id,
+                    channel = %status_snapshot.channel_name,
+                    tgid = ?status_snapshot.tgid,
+                    freq = ?status_snapshot.frequency,
+                    "Squelch Open -> Started recording"
+                );
+                None
+            }
         };
-        if !guard.recording_enabled {
-            return;
-        }
 
-        if let Some(mut session) = guard.pending_release.take() {
-            merge_session_status(&mut session.status, status_snapshot);
-            guard.active_session = Some(session);
-            return;
-        }
-
-        if let Some(active) = &mut guard.active_session {
-            merge_session_status(&mut active.status, status_snapshot);
-        } else {
-            let pre_roll = guard.pre_buffer.get_preroll_bytes();
-            let session =
-                ActiveCallSession::new(self.scanner_id.clone(), status_snapshot.clone(), pre_roll);
-            guard.active_session = Some(session);
-            tracing::info!(
-                scanner_id = %self.scanner_id,
-                channel = %status_snapshot.channel_name,
-                tgid = ?status_snapshot.tgid,
-                freq = ?status_snapshot.frequency,
-                "Squelch Open -> Started recording"
-            );
+        if let Some(session) = to_dispatch {
+            self.finalize_and_dispatch(session);
         }
     }
 
-    /// Transitions an active call session into its hang-time window (`audio/recorder.py:584-590`).
+    /// Transitions an active call session into its hang-time window (`audio/recorder.py:584-590`)
+    /// and clears the pre-roll buffer so prior channel tail audio cannot bleed into a new channel.
     pub fn on_squelch_close(&self, _status_snapshot: &ScannerStatus) {
         let Ok(mut guard) = self.state.lock() else {
             return;
@@ -797,10 +913,11 @@ impl SingleScannerAudioStream {
             session.last_active_time = now_unix_secs();
             guard.pending_release = Some(session);
         }
+        guard.pre_buffer.clear();
     }
 
     /// Immediately cancels and discards any ongoing or pending recording session due to mutual exclusion
-    /// (`audio/recorder.py:591-602`).
+    /// (`audio/recorder.py:591-602`), clearing any buffered pre-roll from the aborted call.
     pub fn abort_session(&self) {
         let Ok(mut guard) = self.state.lock() else {
             return;
@@ -813,6 +930,7 @@ impl SingleScannerAudioStream {
         }
         guard.active_session = None;
         guard.pending_release = None;
+        guard.pre_buffer.clear();
     }
 
     /// Checks whether a pending session's hang time has elapsed and dispatches it if complete
@@ -1301,5 +1419,235 @@ mod tests {
         assert_eq!(active.status.dept_name, "Troop I");
         assert_eq!(active.status.frequency, Some(170.3875));
         assert_eq!(active.status.rssi, 5);
+    }
+
+    #[test]
+    fn test_is_different_channel_detection_cases() {
+        let mut a = ScannerStatus::new("scanner_a", "Scanner A", "BCD436HP");
+        a.system_name = "MOSWIN".to_string();
+        a.channel_name = "Troop C Dispatch".to_string();
+        a.tgid = Some("155".to_string());
+        a.frequency = Some(170.3875);
+
+        // 1. Different TGID -> different channel
+        let mut b = a.clone();
+        b.tgid = Some("209".to_string());
+        b.channel_name = "Fire Dispatch".to_string();
+        assert!(is_different_channel(&a, &b));
+
+        // 2. Same TGID & system, different trunked voice frequency -> same channel (voice freq hop)
+        let mut c = a.clone();
+        c.frequency = Some(171.1125);
+        assert!(!is_different_channel(&a, &c));
+
+        // 3. Same TGID, different non-generic system -> different channel
+        let mut d = a.clone();
+        d.system_name = "SLATER".to_string();
+        assert!(is_different_channel(&a, &d));
+
+        // 4. Conventional channels with different frequencies -> different channel
+        let mut conv1 = ScannerStatus::new("scanner_b", "Scanner B", "BCD996P2");
+        conv1.system_name = "St Francois".to_string();
+        conv1.channel_name = "Law 1".to_string();
+        conv1.frequency = Some(155.7975);
+
+        let mut conv2 = conv1.clone();
+        conv2.channel_name = "EMS 1".to_string();
+        conv2.frequency = Some(155.1600);
+        assert!(is_different_channel(&conv1, &conv2));
+
+        // 5. Same frequency, short distinct channel names ("Law 1" vs "Law 10") -> different channel
+        let mut conv_same_freq = conv1.clone();
+        conv_same_freq.channel_name = "Law 10".to_string();
+        assert!(is_different_channel(&conv1, &conv_same_freq));
+
+        // 6. Long Uniden STS truncation prefix match -> same channel
+        let mut trunc_long = a.clone();
+        trunc_long.channel_name = "St Francois Coun".to_string();
+        trunc_long.tgid = None;
+        trunc_long.frequency = None;
+        let mut full_long = trunc_long.clone();
+        full_long.channel_name = "St Francois County Dispatch".to_string();
+        assert!(!is_different_channel(&trunc_long, &full_long));
+
+        // 7. Generic initial metadata filling in with concrete metadata -> same channel
+        let mut generic = ScannerStatus::new("scanner_a", "Scanner A", "BCD436HP");
+        generic.channel_name = "Scanning...".to_string();
+        generic.system_name = String::new();
+        assert!(!is_different_channel(&generic, &a));
+    }
+
+    #[test]
+    fn test_channel_switch_during_hang_time_splits_recordings_without_bleed() {
+        let dispatched: Arc<Mutex<Vec<CompletedCall>>> = Arc::new(Mutex::new(Vec::new()));
+        let disp_clone = Arc::clone(&dispatched);
+        let cb: DispatchCallback = Arc::new(move |call| {
+            disp_clone.lock().unwrap().push(call);
+        });
+
+        let stream = SingleScannerAudioStream::new(
+            "scanner_a",
+            None,
+            None,
+            AudioChannelMode::Mono,
+            16_000,
+            2.0, // long hang time so Channel B arrives before hang expires
+            0.0,
+            true,
+            Some(cb),
+        );
+
+        let mut ch_a = ScannerStatus::new("scanner_a", "Scanner A", "BCD996P2");
+        ch_a.receiving = true;
+        ch_a.system_name = "County".to_string();
+        ch_a.channel_name = "Law Dispatch".to_string();
+        ch_a.frequency = Some(155.7975);
+
+        let mut ch_b = ScannerStatus::new("scanner_a", "Scanner A", "BCD996P2");
+        ch_b.receiving = true;
+        ch_b.system_name = "County".to_string();
+        ch_b.channel_name = "Fire Dispatch".to_string();
+        ch_b.frequency = Some(154.2800);
+
+        // Channel A transmits 0x11 bytes, then squelch closes (enters hang-time)
+        stream.on_squelch_open(&ch_a);
+        stream.feed_pcm_bytes(&vec![0x11_u8; 2000]);
+        stream.on_squelch_close(&ch_a);
+
+        // Radio immediately switches to Channel B (0x22 gap pre-roll) within hang-time
+        stream.feed_pcm_bytes(&vec![0x22_u8; 1200]);
+        stream.on_squelch_open(&ch_b);
+
+        // Channel A must already be flushed as its own track with zero 0x22 bytes
+        {
+            let calls = dispatched.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].status.channel_name, "Law Dispatch");
+            assert_eq!(calls[0].pcm_bytes.len(), 2000);
+            assert!(calls[0].pcm_bytes.iter().all(|&b| b == 0x11));
+        }
+
+        // Continue Channel B and close
+        stream.feed_pcm_bytes(&vec![0x22_u8; 1000]);
+        stream.on_squelch_close(&ch_b);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // Force hang expiration check after setting short hang for test completion:
+        // finalize Channel B by verifying a 3rd channel split or calling finalize directly
+        let mut ch_c = ScannerStatus::new("scanner_a", "Scanner A", "BCD996P2");
+        ch_c.receiving = true;
+        ch_c.system_name = "County".to_string();
+        ch_c.channel_name = "EMS 1".to_string();
+        ch_c.frequency = Some(155.1600);
+        stream.on_squelch_open(&ch_c);
+
+        let calls = dispatched.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].status.channel_name, "Fire Dispatch");
+        assert_eq!(calls[1].pcm_bytes.len(), 2200);
+        assert!(calls[1].pcm_bytes.iter().all(|&b| b == 0x22));
+    }
+
+    #[test]
+    fn test_back_to_back_channel_switch_while_active_splits_recordings_cleanly() {
+        let dispatched: Arc<Mutex<Vec<CompletedCall>>> = Arc::new(Mutex::new(Vec::new()));
+        let disp_clone = Arc::clone(&dispatched);
+        let cb: DispatchCallback = Arc::new(move |call| {
+            disp_clone.lock().unwrap().push(call);
+        });
+
+        let stream = SingleScannerAudioStream::new(
+            "scanner_a",
+            None,
+            None,
+            AudioChannelMode::Mono,
+            16_000,
+            0.03,
+            0.0,
+            true,
+            Some(cb),
+        );
+
+        let mut tgid_101 = ScannerStatus::new("scanner_a", "Scanner A", "BCD436HP");
+        tgid_101.receiving = true;
+        tgid_101.system_name = "Metro P25".to_string();
+        tgid_101.channel_name = "Ops 1".to_string();
+        tgid_101.tgid = Some("101".to_string());
+
+        let mut tgid_202 = ScannerStatus::new("scanner_a", "Scanner A", "BCD436HP");
+        tgid_202.receiving = true;
+        tgid_202.system_name = "Metro P25".to_string();
+        tgid_202.channel_name = "Fire 2".to_string();
+        tgid_202.tgid = Some("202".to_string());
+
+        // Receive TGID 101, then radio jumps directly to TGID 202 on next poll without closing squelch
+        stream.on_squelch_open(&tgid_101);
+        stream.feed_pcm_bytes(&vec![0x1A_u8; 2000]);
+        stream.on_squelch_open(&tgid_202);
+        stream.feed_pcm_bytes(&vec![0x2B_u8; 2000]);
+        stream.on_squelch_close(&tgid_202);
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        stream.check_hang_time();
+
+        let calls = dispatched.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].status.tgid.as_deref(), Some("101"));
+        assert_eq!(calls[0].pcm_bytes.len(), 2000);
+        assert!(calls[0].pcm_bytes.iter().all(|&b| b == 0x1A));
+
+        assert_eq!(calls[1].status.tgid.as_deref(), Some("202"));
+        assert_eq!(calls[1].pcm_bytes.len(), 2000);
+        assert!(calls[1].pcm_bytes.iter().all(|&b| b == 0x2B));
+    }
+
+    #[test]
+    fn test_same_channel_resume_during_hang_time_merges_single_track() {
+        let dispatched: Arc<Mutex<Vec<CompletedCall>>> = Arc::new(Mutex::new(Vec::new()));
+        let disp_clone = Arc::clone(&dispatched);
+        let cb: DispatchCallback = Arc::new(move |call| {
+            disp_clone.lock().unwrap().push(call);
+        });
+
+        let stream = SingleScannerAudioStream::new(
+            "scanner_a",
+            None,
+            None,
+            AudioChannelMode::Mono,
+            16_000,
+            0.03,
+            0.0,
+            true,
+            Some(cb),
+        );
+
+        let mut reply1 = ScannerStatus::new("scanner_a", "Scanner A", "BCD436HP");
+        reply1.receiving = true;
+        reply1.system_name = "MOSWIN".to_string();
+        reply1.channel_name = "Troop C".to_string();
+        reply1.tgid = Some("5008".to_string());
+        reply1.frequency = Some(851.3750);
+
+        let mut reply2 = reply1.clone();
+        reply2.frequency = Some(852.6250); // trunked grant frequency hop on same TGID
+
+        stream.on_squelch_open(&reply1);
+        stream.feed_pcm_bytes(&vec![0x11_u8; 1600]);
+        stream.on_squelch_close(&reply1);
+        stream.feed_pcm_bytes(&vec![0x33_u8; 800]);
+        stream.on_squelch_open(&reply2);
+        stream.feed_pcm_bytes(&vec![0x44_u8; 1600]);
+        stream.on_squelch_close(&reply2);
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        stream.check_hang_time();
+
+        let calls = dispatched.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].status.tgid.as_deref(), Some("5008"));
+        assert_eq!(calls[0].pcm_bytes.len(), 4000);
+        assert!(calls[0].pcm_bytes[..1600].iter().all(|&b| b == 0x11));
+        assert!(calls[0].pcm_bytes[1600..2400].iter().all(|&b| b == 0x33));
+        assert!(calls[0].pcm_bytes[2400..].iter().all(|&b| b == 0x44));
     }
 }

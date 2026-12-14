@@ -612,3 +612,18 @@ This living document is the **shared memory** between AI models, human developer
   - VM 123 deploy (`30312c6`): stashed & cleanly popped `BufferSize::Fixed(2048)` hotfix in `crates/sc-audio/src/stream.rs`, ran `cargo test --workspace --no-fail-fast` (61 passed, 0 failed) and `cargo build --release --bin scanner-controller` (`20.57s`), restarted `scanscribe-scanner` (`active`), verified `GET http://127.0.0.1:8080/api/health` (`healthy`, `uptime_seconds: 3`, both `BCD436HP` and `BCD996P2` connected) and `GET http://127.0.0.1:8080/` returns `0` matches for `cfg_feeder_sidecar_json`.
 - **Gotchas / Warnings for Next Model:** None.
 - **Next Tasks / Unfinished Work:** Proceed to Phase 3 (`sc-audio` N-channel loopback mixer).
+
+### 2026-12-13 18:32 | Claude / Antigravity (Windows Dev Workstation)
+- **Phase:** Post-Phase 2 Bugfix — Split Recording Tracks & Isolate Pre-Roll on Channel Switch (`sc-audio`)
+- **Work Performed:**
+  - Added [`is_different_channel`](crates/sc-audio/src/stream.rs) (plus `names_conflict` helper and re-export in [`crates/sc-audio/src/lib.rs`](crates/sc-audio/src/lib.rs)) distinguishing different TGIDs, systems, conventional frequencies (>1.5 kHz delta), or distinct non-generic channel names while tolerating trunked voice-grant frequency hops on the same TGID and Uniden 16-char LCD prefix truncations.
+  - Updated [`SingleScannerAudioStream::on_squelch_open`](crates/sc-audio/src/stream.rs) so switching to a different channel during hang-time (`pending_release`) or mid-stream (`active_session`) immediately flushes and dispatches the prior track before starting a clean track for the new channel, while same-channel resumes within hang-time still merge into one recording.
+  - Updated `on_squelch_open`, `on_squelch_close`, and `abort_session` in [`crates/sc-audio/src/stream.rs`](crates/sc-audio/src/stream.rs) to clear `pre_buffer` at session boundaries so prior channel audio cannot bleed into subsequent tracks.
+  - Added 4 unit tests in [`crates/sc-audio/src/stream.rs`](crates/sc-audio/src/stream.rs): `test_is_different_channel_detection_cases`, `test_channel_switch_during_hang_time_splits_recordings_without_bleed`, `test_back_to_back_channel_switch_while_active_splits_recordings_cleanly`, and `test_same_channel_resume_during_hang_time_merges_single_track`.
+- **Intentional Behaviour Deviations from Python:** Legacy `SingleScannerAudioStream` blindly merged any hang-time or back-to-back call into the previous track regardless of TGID/frequency/channel change; Rust now splits into separate per-channel tracks cleanly.
+- **Live Capture Impact:** Pending VM 123 deploy below.
+- **Verification Performed:**
+  - Windows gate: `cargo fmt --all -- --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace --no-fail-fast` (65 passed, 0 failed across all crates), `cargo build --release --bin scanner-controller` (`25.74s`).
+- **Gotchas / Warnings for Next Model:**
+  - VM 123 still carries the local uncommitted `BufferSize::Fixed(2048)` hotfix in `crates/sc-audio/src/stream.rs`; verify `git stash pop` merges cleanly without conflicts.
+- **Next Tasks / Unfinished Work:** Deploy and verify on VM 123 (`192.168.10.149`), then proceed to Phase 3 (`sc-audio` N-channel loopback mixer).
